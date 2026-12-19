@@ -1,0 +1,15 @@
+[Unit]
+Description=foreman-telegram-watch
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/foreman-telegram-relay
+Environment=PATH=%h/.local/bin:/usr/bin:/bin
+UMask=0077
+ExecStart=/usr/bin/bash %h/.local/share/foreman-telegram-relay/watch.sh
+Restart=always
+RestartSec=10
+LimitCORE=0
+
+[Install]
+WantedBy=default.target
