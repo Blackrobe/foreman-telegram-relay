@@ -40,6 +40,59 @@ class Install(unittest.TestCase):
         ):
             select_foreman.require_drained()
 
+    def test_watcher_inbox_formats_and_filters(self):
+        subprocess.run(self.installer, capture_output=True, check=True)
+        mail = self.state / "mail"
+        (mail / "workers.txt").write_text("worker-1\n")
+        inbox = mail / "inbox-foreman.log"
+        reports = (
+            "2026-01-01 10:00 UTC | worker-1 | CHECKPOINT | private\n"
+            "2026-01-01 17:01 WIB | other | DONE | private\n"
+            "2026-01-01 17:02 WIB | worker-1 | DONE | private\n"
+            "2026-01-01 10:03 UTC | worker-1 | DONE | private\n"
+            "2026-01-01 17:04 WIB | worker-1 | WORKER_PROGRESS | private\n"
+            "2026-01-01 17:05 WIB | worker-1 | ACK | private\n"
+        )
+        # End the installed watcher after its first poll.
+        (self.app / "foremen_telegram.py").write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "if sys.argv[1] == 'provider': print('GEMINI')\n"
+            "else: Path('delivery').write_text(' '.join(sys.argv[1:]))\n"
+        )
+        sleep = self.home / "sleep"
+        sleep.write_text("#!/bin/sh\nexit 42\n")
+        sleep.chmod(0o700)
+        cursor = mail / ".foreman-watch-pos"
+        messages = (
+            "2026-01-01 17:06 WIB | worker-1 | PROGRESS | private\n"
+            "2026-01-01 17:07 WIB | GPT_FOREMAN | TO_GEMINI_FOREMAN | private\n"
+            "2026-01-01 17:08 WIB | GPT_FOREMAN | TO_CLAUDE_FOREMAN | private\n"
+        )
+        for mode, lines, expected in [
+            ("default", reports, "1-5"),
+            ("detailed", reports, "3-4"),
+            ("default", messages, "2-2"),
+            ("detailed", messages, "1-2"),
+        ]:
+            with self.subTest(mode=mode, expected=expected):
+                inbox.write_text(lines)
+                cursor.write_text("0\n")
+                delivery = self.home / "delivery"
+                delivery.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["/usr/bin/bash", self.app / "watch.sh"],
+                    cwd=self.home,
+                    env=dict(
+                        os.environ,
+                        PATH=f"{self.home}:/usr/bin:/bin",
+                        FOREMAN_WORKER_FILTER=mode,
+                    ),
+                    timeout=5,
+                )
+                self.assertEqual(result.returncode, 42)
+                self.assertEqual(delivery.read_text(), f"monitor {expected} GEMINI")
+                self.assertEqual(cursor.read_text(), f"{len(lines.splitlines())}\n")
+
     def test_pair_owner_only_and_no_overwrite(self):
         def message(user):
             return dict(

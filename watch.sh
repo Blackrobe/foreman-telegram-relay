@@ -14,6 +14,11 @@ helper="$(dirname -- "$0")/foremen_telegram.py"
 mail=${2:-"$HOME/.config/foreman-telegram-relay/mail"}
 inbox="$mail/inbox-foreman.log"
 workers="$mail/workers.txt"
+case ${FOREMAN_WORKER_FILTER:-default} in
+    default) ignored='^(ACK|PROGRESS|INFO)$' ;;
+    detailed) ignored='^(EXECUTED|EXECUTING|ACK|CHECKPOINT|ORG_RESTORED|WORKER_PROGRESS|START|ORG|ORG_WAIT|INFO|RESUMED|GATE_REFRESH|STATUS|SWEEP_STARTED|GATES_HOLD|DRAINING|POST_CHECK|WRAPPED|AS[0-9]+)$' ;;
+    *) printf '%s\n' 'Unknown FOREMAN_WORKER_FILTER' >&2; exit 2 ;;
+esac
 cursor="$mail/.foreman-watch-pos"
 errors="$mail/foreman-telegram-watch.err"
 [[ -r $inbox && -r $workers ]]
@@ -47,14 +52,14 @@ while :; do
             fi
         fi
         # Match headers only. Never send message bodies to the agent or the journal.
-        range=$(awk -v provider="$provider" -F '[[:space:]]*[|][[:space:]]*' -v start="$start" -v end="$t" '
+        range=$(awk -v ignored="$ignored" -v provider="$provider" -F '[[:space:]]*[|][[:space:]]*' -v start="$start" -v end="$t" '
             FILENAME == ARGV[1] {
                 if ($0 ~ /^[A-Za-z0-9_-]+$/) owned[$0]=1
                 next
             }
-            FNR <= start || FNR > end || NF < 4 || $1 !~ /^[0-9: -]*UTC$/ { next }
+            FNR <= start || FNR > end || NF < 4 || $1 !~ /^[0-9: -]*(UTC|WIB)$/ { next }
             ($2 ~ /^(CLAUDE|GEMINI|GPT)_FOREMAN$/ && $3 == ("TO_" provider "_FOREMAN")) ||
-            (($2 in owned) && $3 !~ /^(ACK|PROGRESS|INFO)$/) {
+            (($2 in owned) && $3 !~ ignored) {
                 if (!first) first=FNR
                 last=FNR
             }

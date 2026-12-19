@@ -94,7 +94,9 @@ In your paired chat, send `/status` and then a harmless message such as “Reply
 
 To add another profile, run its probe and preview, then use `enroll` in place of `select`. Send a switch command alone. Wait for confirmation and check `/status` before sending more work. The relay rejects stale switch commands and holds the current route if it cannot verify both sessions or work is outstanding. It can discard follow-ups in the same Telegram batch to prevent misdelivery.
 
-The watcher is required even if you do not use worker reports. Its roster starts empty. For optional local coordination, put one alphanumeric worker name per line in `~/.config/foreman-telegram-relay/mail/workers.txt`. Append reports to `inbox-foreman.log` in the same directory using the form `YYYY-MM-DD HH:MM UTC | worker1 | DONE | summary`. The watcher checks every six minutes and sends line ranges to the agent. It does not automatically forward worker reports to Telegram. See [acknowledgments](SKILL.md).
+The watcher is required even if you do not use worker reports. Its roster starts empty. For optional local coordination, put one alphanumeric worker name per line in `~/.config/foreman-telegram-relay/mail/workers.txt`. Append reports to `inbox-foreman.log` in the same directory using the form `YYYY-MM-DD HH:MM UTC | worker1 | DONE | summary`. Both UTC and WIB timestamp suffixes are accepted. The watcher checks every six minutes and sends line ranges to the agent. It does not automatically forward worker reports to Telegram. See [acknowledgments](SKILL.md).
+
+By default the watcher skips `ACK`, `PROGRESS` and `INFO`. For workers that use `WORKER_PROGRESS`, `CHECKPOINT` and other detailed status events, set `Environment=FOREMAN_WORKER_FILTER=detailed` in the watcher unit’s `[Service]` section. This replaces the default list with the detailed list in [watch.sh](watch.sh). In this mode a plain `PROGRESS` event triggers review. Both filters leave messages addressed to the selected Foreman eligible for review.
 
 ## Recovery and upgrades
 
