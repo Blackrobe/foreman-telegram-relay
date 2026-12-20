@@ -7,7 +7,7 @@ Telegram DM → relay → local SQLite queue → selected herdr pane
                    ← verified claim and reply ← agent helper
 ```
 
-An idle agent sees messages such as `[Telegram] Q: How far did the tests get?`. A queue receipt confirms local storage. The agent must claim the exact request before acting. Repeated messages include a unique ID. Busy agents, long messages and special input can receive an ID alone.
+An idle agent sees messages such as `[Telegram] Q: How far did the tests get?`. A queue receipt confirms local storage. The agent must claim the exact request before acting. Repeated messages include a unique ID. On both herdr Desktop and TUI, Claude Code also receives safe one-line text during a working turn when its verified composer is empty. Desktop uses `hc send --if working` and TUI uses `herdr agent prompt`. Neither forces input. Inbox monitors wait for idle. Multiline or special terminal input, long messages and other busy providers can receive an ID alone.
 
 **Security boundary.** A paired account can send instructions to an agent that has your local permissions. Use a dedicated bot and an account with the least access needed. Review [the agent instructions](SKILL.md) and [security notes](SECURITY.md) before connecting a session. Start with a harmless request. Avoid sending secrets or sensitive data.
 

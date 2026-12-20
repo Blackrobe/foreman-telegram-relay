@@ -246,12 +246,64 @@ class Providers(unittest.TestCase):
         for bad in ("plain", "[Telegram] Q: "):
             self.assertEqual(REAL_RUN(cmd + [bad], env={"HOME": str(home)}).returncode, 2)
 
+    def test_tui_working_plain_steer_progress_and_reply(self):
+        self.config["provider"] = "claude"
+        self.state = "working"
+        thread = r.caller_key()
+        text = "How far along are we?"
+        relay.enqueue(self.db, text, "live")
+        with patch.object(relay, "footer_digest", r.footer_digest), patch.object(
+            r.subprocess, "check_output"
+        ) as read:
+            read.return_value = "❯ \nrule\nmode"
+            self.config["footer"] = r.footer_digest(PANE, 3)
+            relay.dispatch_pending(self.db, "live")
+            self.run.assert_not_called()
+            read.return_value += " · esc to interrupt"
+            clean = read.return_value
+            read.return_value = "draft " + clean
+            relay.dispatch_pending(self.db, "live")
+            self.run.assert_not_called()
+            read.return_value = clean
+            relay.dispatch_pending(self.db, "live")
+            relay.dispatch_pending(self.db, "live")
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0][-2:], [PANE, relay.PREFIX + text])
+        job = relay.claim(self.db, thread, text)
+        with self.assertRaises(ValueError):
+            relay.claim(self.db, thread, text)
+        relay.reply(self.db, thread, job["id"], "started", progress=True)
+        relay.reply(self.db, thread, job["id"], "done")
+        with self.assertRaises(ValueError):
+            relay.reply(self.db, thread, job["id"], "again")
+        bodies = self.db.execute("select body from outgoing order by seq").fetchall()
+        self.assertEqual(bodies, [("Claude Foreman\nstarted",), ("Claude Foreman\ndone",)])
+
+    def test_tui_working_readiness_fallback(self):
+        self.config["provider"] = "claude"
+        agent = dict(pane_id=PANE, agent="claude", agent_status="working",
+                     agent_session=dict(agent="claude", value=SESSION))
+        flags = dict(visible_idle=False, visible_working=True, visible_blocker=False,
+                     screen_detection_skipped=False, skip_state_update=False)
+        with patch.object(relay, "herdr", return_value=dict(agent=agent)), patch.object(
+            relay.subprocess, "check_output", side_effect=lambda *a, **kw: json.dumps(flags)
+        ):
+            relay.ready(self.config, "working")
+            for name in flags:
+                flags[name] = not flags[name]
+                with self.assertRaises(ValueError):
+                    relay.ready(self.config, "working")
+                flags[name] = not flags[name]
+            agent["interactive_ready"] = False
+            with self.assertRaises(ValueError):
+                relay.ready(self.config, "working")
+
     def test_round_trip(self):
         for provider in ("gemini", "claude"):
             self.config["provider"] = provider
             thread = r.caller_key()
-            self.state = "working"
-            self.assertEqual(relay.enqueue(self.db, "private instruction", "live"), "pending")
+            self.state = "working" if provider == "gemini" else "blocked"
+            self.assertEqual(relay.enqueue(self.db, "private instruction\nsecond line", "live"), "pending")
             relay.dispatch_pending(self.db, "live")
             self.run.assert_not_called()
             self.state = "idle"
@@ -259,12 +311,12 @@ class Providers(unittest.TestCase):
             relay.dispatch_pending(self.db, "live")
             self.run.assert_called_once()
             cmd = self.run.call_args.args[0]
-            self.assertNotIn("private instruction", str(cmd))
+            self.assertNotIn("private instruction\nsecond line", str(cmd))
             self.assertEqual(cmd[-2], PANE)
             display = cmd[-1].removeprefix(relay.PREFIX)
             self.assertRegex(display, r"^\[request [0-9a-f]{16}\]$")
             job = relay.claim(self.db, thread, display)
-            self.assertEqual(job["message"], "private instruction")
+            self.assertEqual(job["message"], "private instruction\nsecond line")
             with self.assertRaises(ValueError):
                 relay.claim(self.db, thread, display)
             relay.reply(self.db, thread, job["id"], "done")

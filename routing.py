@@ -430,7 +430,7 @@ def caller_key():
     return session_key(config)
 
 
-def footer_digest(pane, lines):
+def footer_digest(pane, lines, *, claude_working=False):
     # Enroll only a reviewed empty input and stable footer. Never persist screen text.
     require(type(lines) is int and 2 <= lines <= 8)
     if desktop(pane):
@@ -450,6 +450,12 @@ def footer_digest(pane, lines):
         re.sub(r"(\| ctx )\d+%( \| 5h )\d+%( \| 7d )\d+%", r"\1<PCT>\2<PCT>\3<PCT>", s)
         for s in tail
     ]
+    if claude_working:
+        # Only normalize the live Claude interrupt hint. All other rows,
+        # including the empty composer, must match the enrollment.
+        suffix = " · esc to interrupt"
+        require(tail[-1].endswith(suffix))
+        tail[-1] = tail[-1][:-len(suffix)]
     if desktop(pane):
         # A resized window only changes the length of horizontal rules.
         tail = ["─" * 10 if re.fullmatch("─{10,}", row) else row for row in tail]

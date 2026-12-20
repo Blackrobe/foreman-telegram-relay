@@ -120,6 +120,93 @@ class Desktop(unittest.TestCase):
         relay.notify(self.db, thread, "test")
         self.assertEqual(self.db.execute("select count(*) from outgoing").fetchone()[0], 2)
 
+    def working(self):
+        self.agent["status"]["state"] = "working"
+        self.screen += " · esc to interrupt"
+        thread, _, stamp, _ = r.route()
+        relay.heartbeat(self.db, stamp)
+        return thread, stamp
+
+    def test_working_text_repeat_and_multiline(self):
+        thread, stamp = self.working()
+        for question in ("hello", "hello", "two\nlines"):
+            relay.enqueue(self.db, question, stamp)
+            relay.dispatch_pending(self.db, stamp)
+            relay.dispatch_pending(self.db, stamp)
+            args, = self.sent
+            self.sent.clear()
+            self.assertEqual(args[:-1], ("--if", "working", "t43", "--"))
+            display = args[-1].removeprefix(relay.PREFIX)
+            job = relay.claim(self.db, thread, display)
+            self.assertEqual(job["message"], question)
+            tag = "[request " + job["id"] + "]"
+            if "\n" in question:
+                self.assertEqual(display, tag)
+            elif getattr(self, "repeated", False):
+                self.assertEqual(display, tag + " hello")
+            else:
+                self.assertEqual(display, "hello")
+                self.repeated = True
+            with self.assertRaises(ValueError):
+                relay.claim(self.db, thread, display)
+
+    def test_steer_draft_dialog_and_transition(self):
+        thread, stamp = self.working()
+        clean = self.screen
+        relay.enqueue(self.db, "hello", stamp)
+        for state, screen in (("working", "draft" + clean), ("working", clean + "?"),
+                              ("blocked", clean), ("working", clean.split(" ·")[0])):
+            self.agent["status"]["state"] = state
+            self.screen = screen
+            relay.dispatch_pending(self.db, stamp)
+            self.assertFalse(self.sent)
+        self.screen = clean
+        with patch.object(relay, "verify_steer", side_effect=[None, ValueError()]):
+            relay.dispatch_pending(self.db, stamp)
+        self.assertFalse(self.sent)
+        self.agent["status"]["state"] = "idle"
+        self.screen = clean.split(" ·")[0]
+        relay.dispatch_pending(self.db, stamp)
+        self.assertEqual(self.sent, [("--if", "idle", "t43", "--", relay.PREFIX+"hello")])
+
+    def test_draft_during_last_route_check(self):
+        _, stamp = self.working()
+        relay.enqueue(self.db, "hello", stamp)
+        calls = 0
+        def observe(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                self.screen = "draft " + self.screen
+            return r.route(**kwargs)
+        with patch.object(relay, "route", side_effect=observe):
+            relay.dispatch_pending(self.db, stamp)
+        self.assertEqual(calls, 3)
+        self.assertFalse(self.sent)
+        self.assertEqual(self.db.execute("select sent from deferred").fetchone(), (0,))
+
+    def test_steer_timeout_never_resubmits(self):
+        thread, stamp = self.working()
+        relay.enqueue(self.db, "hello", stamp)
+        def uncertain(op, *args, **kwargs):
+            result = self.hc(op, *args, **kwargs)
+            if op == "send":
+                raise TimeoutError()
+            return result
+        with patch.object(r, "hc", side_effect=uncertain):
+            relay.dispatch_pending(self.db, stamp)
+            relay.dispatch_pending(self.db, stamp)
+        self.assertEqual(len(self.sent), 1)
+        with self.assertRaises(ValueError):
+            relay.claim(self.db, thread, "hello")
+
+    def test_working_monitor_waits(self):
+        thread, stamp = self.working()
+        with self.db:
+            self.db.execute("insert into monitor_queue values(?,?,?,0)", (thread, "2-4", stamp))
+        relay.dispatch_pending(self.db, stamp)
+        self.assertFalse(self.sent)
+
     def test_monitor_delivery_and_ack(self):
         thread, _, stamp, _ = r.route()
         relay.heartbeat(self.db, stamp)

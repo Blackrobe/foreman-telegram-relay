@@ -103,8 +103,8 @@ def ready(config, state):
             )
         )
         require(
-            flags["visible_idle"] is True
-            and flags["visible_working"] is False
+            flags["visible_idle"] is (state != "working")
+            and flags["visible_working"] is (state == "working")
             and flags["visible_blocker"] is False
             and flags["screen_detection_skipped"] is False
             and flags["skip_state_update"] is False
@@ -145,13 +145,23 @@ def native_submit(pane, text):
     )
 
 
+def verify_steer(thread, pane, stamp):
+    config = selection()
+    require(config["provider"] == "claude" and session_key(config) == thread)
+    if not routing.desktop(pane):
+        ready(dict(config, pane=pane), "working")
+    require(route() == (thread, pane, stamp, "working"))
+    require(footer_digest(pane, config["lines"], claude_working=True) == config["footer"])
+
+
 def dispatch_pending(db, stamp):
     # Only one unaccepted prompt at a time. Mark before submission, never retry
     # an ambiguous timeout. A matching claim is the only acceptance signal.
     if selection()["provider"] == "gpt":
         return
     thread, live_pane, current, status = verified_read(route, notifying=True)
-    if current != stamp or status not in ("idle", "done"):
+    steering = status == "working" and selection()["provider"] == "claude"
+    if current != stamp or (not steering and status not in ("idle", "done")):
         return
     with db:
         db.execute("begin immediate")
@@ -170,14 +180,18 @@ def dispatch_pending(db, stamp):
         # later Telegram traffic briefly while herdr observes the turn.
         if pending and (pending[1] or (monitor and monitor[1] > time.time() - 30)):
             return
-        if not pending and (not monitor or monitor[1]):
+        if not pending and (steering or not monitor or monitor[1]):
             return
         key = pending[0] if pending else None
         config = selection()
         try:
-            if footer_digest(live_pane, config["lines"]) != config["footer"]:
-                return
-            pane = verified_pane(thread, stamp)
+            if steering:
+                pane = live_pane
+                verify_steer(thread, pane, stamp)
+            else:
+                if footer_digest(live_pane, config["lines"]) != config["footer"]:
+                    return
+                pane = verified_pane(thread, stamp)
             live(db, stamp)
         except (ValueError, KeyError, subprocess.SubprocessError, OSError):
             # Settings, permission dialogs and partial redraws are transient.
@@ -197,7 +211,21 @@ def dispatch_pending(db, stamp):
             db.execute("update monitor_queue set sent=unixepoch() where thread=?", (thread,))
     try:
         text = PREFIX + display if pending else "Inbox monitor: review lines " + monitor[0]
-        if routing.desktop(pane):
+        if steering:
+            # Recheck after commit. Only a failure BEFORE invoking the transport can
+            # release the reservation. A timeout may mean Enter was sent.
+            try:
+                live(db, stamp)
+                verify_steer(thread, pane, stamp)
+            except (ValueError, KeyError, subprocess.SubprocessError, OSError):
+                with db:
+                    db.execute("update deferred set sent=0 where id=?", (key,))
+                return
+            if routing.desktop(pane):
+                routing.hc("send", "--if", "working", pane, "--", text, timeout=8)
+            else:
+                native_submit(pane, text)
+        elif routing.desktop(pane):
             require(verified_pane(thread, stamp) == pane)
             live(db, stamp)
             desktop_submit(thread, pane, stamp, text)
@@ -476,9 +504,10 @@ def enqueue(db, q, stamp, test=False):
         # Native prompts are submitted through a terminal. Keep control
         # keystrokes and client file mentions out of the input editor.
         terminal_syntax = native and re.search(r"[\n\t]|(?:^|\s)@\S", q)
+        show = status in ("idle", "done") or selection()["provider"] == "claude"
         display = (
             reserve_display(db, scope, q, key)
-            if status in ("idle", "done") and not terminal_syntax
+            if show and not terminal_syntax
             else f"[request {key}]"
         )
         db.execute("insert into jobs values(?,unixepoch(),?,null,?)", (key, q, int(test)))
