@@ -131,11 +131,93 @@ class Providers(unittest.TestCase):
             relay.handled(self.db, key, "8")
         self.run.assert_not_called()
 
+    def test_receipts_follow_submission_for_each_provider(self):
+        for provider, name in (("claude", "Claude"), ("gemini", "Gemini"), ("gpt", "GPT")):
+            self.config["provider"] = provider
+            for state in ("idle", "done", "working"):
+                with self.subTest(provider=provider, state=state), sqlite3.connect(":memory:") as db:
+                    relay.setup(db)
+                    relay.heartbeat(db, "live")
+                    self.state = state
+                    self.send.reset_mock()
+                    self.run.reset_mock()
+                    self.queue.reset_mock()
+                    with patch.object(relay, "steer") as steer:
+                        relay.handle(db, {}, "hello", "live")
+                        held = provider == "gemini" and state == "working"
+                        lead = "Queued for " if held else (
+                            "Steering request submitted to " if state == "working" else "Sent to "
+                        )
+                        self.send.assert_called_once_with({}, lead + name + " Foreman.")
+                        self.assertEqual(self.run.call_count, int(provider != "gpt" and not held))
+                        self.assertEqual(steer.call_count, int(provider == "gpt" and state == "working"))
+                        self.assertEqual(self.queue.call_count, int(provider == "gpt" and state != "working"))
+                        relay.dispatch_pending(db, "live")
+                        self.assertEqual(self.run.call_count, int(provider != "gpt" and not held))
+                db.close()
+
+    def test_receipts_for_draft_and_older_unclaimed_request(self):
+        self.config["provider"] = "claude"
+        self.state = "working"
+        self.footer.side_effect = ValueError
+        relay.handle(self.db, {}, "first", "live")
+        self.send.assert_called_once_with({}, "Queued for Claude Foreman.")
+        self.run.assert_not_called()
+        self.send.reset_mock()
+        self.footer.side_effect = None
+        relay.handle(self.db, {}, "second", "live")
+        self.send.assert_called_once_with({}, "Queued for Claude Foreman.")
+        self.run.assert_not_called()
+        relay.dispatch_pending(self.db, "live")
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0][-1], relay.PREFIX + "first")
+
+    def test_receipt_route_read_failure_before_reservation(self):
+        with patch.object(relay, "verified_read", side_effect=ValueError):
+            relay.handle(self.db, {}, "hello", "live")
+        self.send.assert_called_once_with({}, "Queued for Gemini Foreman.")
+        self.run.assert_not_called()
+        relay.dispatch_pending(self.db, "live")
+        relay.dispatch_pending(self.db, "live")
+        self.run.assert_called_once()
+
+    def test_claim_racing_timeout_is_not_a_successful_submission(self):
+        def pickup(*args, **kwargs):
+            relay.claim(self.db, r.session_key(self.config), "hello")
+            raise TimeoutError
+        self.run.side_effect = pickup
+        relay.handle(self.db, {}, "hello", "live")
+        self.send.assert_called_once_with({}, "Already claimed by Gemini Foreman.")
+        relay.dispatch_pending(self.db, "live")
+        self.run.assert_called_once()
+
+    def test_claim_before_receipt_is_not_queued(self):
+        def pickup(db, stamp, expected_id):
+            relay.claim(db, r.session_key(self.config), "hello")
+        with patch.object(relay, "dispatch_pending", side_effect=pickup):
+            relay.handle(self.db, {}, "hello", "live")
+        self.send.assert_called_once_with({}, "Already claimed by Gemini Foreman.")
+        self.run.assert_not_called()
+
+    def test_tui_multiline_plain_text_and_exact_match(self):
+        self.config["provider"] = "claude"
+        self.state = "working"
+        original = "first line\nsecond line"
+        relay.handle(self.db, {}, original, "live")
+        self.run.assert_called_once()
+        display = "first line ↵ second line"
+        self.assertEqual(self.run.call_args.args[0][-1], relay.PREFIX + display)
+        thread = r.session_key(self.config)
+        with self.assertRaises(ValueError):
+            relay.claim(self.db, thread, original)
+        self.assertEqual(relay.claim(self.db, thread, display)["message"], original)
+        self.send.assert_called_once_with({}, "Steering request submitted to Claude Foreman.")
+
     def test_same_session_recovery_after_delivery(self):
         key = r.caller_key()
         self.db.executescript("create table cursor(id integer); insert into cursor values(0)")
         relay.handle(self.db, {}, "go", "live")
-        self.send.assert_called_once_with({}, "Queued for Gemini Foreman.")
+        self.send.assert_called_once_with({}, "Sent to Gemini Foreman.")
         relay.dispatch_pending(self.db, "live")
         tag = self.run.call_args.args[0][-1].removeprefix(relay.PREFIX)
         self.route.side_effect = [ValueError(), (key, PANE, "live", "working")]
@@ -213,7 +295,7 @@ class Providers(unittest.TestCase):
 
     def test_special_messages_still_tagged(self):
         for text in (
-            "first\nsecond",
+            "first\n@file",
             "a\tb",
             "read @file",
             "x" * 901,
@@ -303,7 +385,7 @@ class Providers(unittest.TestCase):
             self.config["provider"] = provider
             thread = r.caller_key()
             self.state = "working" if provider == "gemini" else "blocked"
-            self.assertEqual(relay.enqueue(self.db, "private instruction\nsecond line", "live"), "pending")
+            self.assertEqual(relay.enqueue(self.db, "private instruction\n@file", "live"), "pending")
             relay.dispatch_pending(self.db, "live")
             self.run.assert_not_called()
             self.state = "idle"
@@ -311,12 +393,12 @@ class Providers(unittest.TestCase):
             relay.dispatch_pending(self.db, "live")
             self.run.assert_called_once()
             cmd = self.run.call_args.args[0]
-            self.assertNotIn("private instruction\nsecond line", str(cmd))
+            self.assertNotIn("private instruction\n@file", str(cmd))
             self.assertEqual(cmd[-2], PANE)
             display = cmd[-1].removeprefix(relay.PREFIX)
             self.assertRegex(display, r"^\[request [0-9a-f]{16}\]$")
             job = relay.claim(self.db, thread, display)
-            self.assertEqual(job["message"], "private instruction\nsecond line")
+            self.assertEqual(job["message"], "private instruction\n@file")
             with self.assertRaises(ValueError):
                 relay.claim(self.db, thread, display)
             relay.reply(self.db, thread, job["id"], "done")
@@ -356,8 +438,10 @@ class Providers(unittest.TestCase):
         for cmd in ("/gpt go", "/gpt\ngo", "/gpt@bot go", "/other"):
             relay.handle(self.db, {}, cmd, "live")
         self.assertEqual(self.db.execute("select count(*) from jobs").fetchone()[0], 0)
-        relay.handle(self.db, {}, "/gemini go", "live")
+        self.send.reset_mock()
         self.run.side_effect = TimeoutError
+        relay.handle(self.db, {}, "/gemini go", "live")
+        self.send.assert_not_called()
         relay.dispatch_pending(self.db, "live")
         relay.dispatch_pending(self.db, "live")
         self.run.assert_called_once()

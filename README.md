@@ -7,7 +7,7 @@ Telegram DM → relay → local SQLite queue → selected herdr pane
                    ← verified claim and reply ← agent helper
 ```
 
-An idle agent sees messages such as `[Telegram] Q: How far did the tests get?`. A queue receipt confirms local storage. The agent must claim the exact request before acting. Repeated messages include a unique ID. On both herdr Desktop and TUI, Claude Code also receives safe one-line text during a working turn when its verified composer is empty. Desktop uses `hc send --if working` and TUI uses `herdr agent prompt`. Neither forces input. Inbox monitors wait for idle. Multiline or special terminal input, long messages and other busy providers can receive an ID alone.
+An idle agent sees messages such as `[Telegram] Q: How far did the tests get?`. A queue receipt confirms local storage. The agent must claim the exact request before acting. Repeated messages include a unique ID. On both herdr Desktop and TUI, Claude Code also receives ordinary text during a working turn when its verified composer is empty. Desktop uses `hc send --if working` and TUI uses `herdr agent prompt`. Neither forces input. Inbox monitors wait for idle. Native prompts show each line break as ` ↵ ` to avoid sending an extra Enter. Match the exact display to retrieve the original lines. Special terminal input, long messages and other busy providers can receive an ID alone.
 
 **Security boundary.** A paired account can send instructions to an agent that has your local permissions. Use a dedicated bot and an account with the least access needed. Review [the agent instructions](SKILL.md) and [security notes](SECURITY.md) before connecting a session. Start with a harmless request. Avoid sending secrets or sensitive data.
 
@@ -132,3 +132,8 @@ Use the same probe, preview and selection steps from the actual agent terminal. 
 Desktop uses local live terminals only. Both named tabs and direct hc run processes are eligible. An hc attach viewer can mirror status but cannot serve as the agent. The relay checks Linux foreground process groups, controlling terminal and session evidence twice. It never uses tab names as identity. A private Claude session directory must remain owner-only if the shell creates group-writable records.
 
 Desktop needs a reported agent status and verifiable local process data. Codex must expose the thread writer and rollout to the service account. Gemini must report as agy and explicitly resume the selected conversation. Missing evidence blocks delivery. The relay does not start or restore agents. Keep the composer empty for enrollment and delivery. A timed-out submission may still arrive, so verify before resending.
+
+
+### Telegram acknowledgements
+
+“Steering request submitted” confirms a working-turn submission. “Sent” confirms idle or done submission, including acceptance by the Codex queue. “Queued” means the relay held that specific request for later dispatch. A working Gemini session waits for idle. These receipts do not confirm a claim or completion.

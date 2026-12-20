@@ -154,7 +154,7 @@ def verify_steer(thread, pane, stamp):
     require(footer_digest(pane, config["lines"], claude_working=True) == config["footer"])
 
 
-def dispatch_pending(db, stamp):
+def dispatch_pending(db, stamp, *, expected_id=None):
     # Only one unaccepted prompt at a time. Mark before submission, never retry
     # an ambiguous timeout. A matching claim is the only acceptance signal.
     if selection()["provider"] == "gpt":
@@ -176,6 +176,10 @@ def dispatch_pending(db, stamp):
         monitor = db.execute(
             "select span,sent from monitor_queue where thread=? and stamp=?", (thread, stamp)
         ).fetchone()
+        # An immediate receipt must refer only to the newly stored job.
+        # Older work and monitor prompts stay with the regular poll loop.
+        if expected_id is not None and (not pending or pending[0] != expected_id):
+            return
         # An unacknowledged inbox prompt is never resubmitted. Only hold
         # later Telegram traffic briefly while herdr observes the turn.
         if pending and (pending[1] or (monitor and monitor[1] > time.time() - 30)):
@@ -202,9 +206,8 @@ def dispatch_pending(db, stamp):
             # tag from an earlier version must keep that original identity.
             display, question = pending[2:]
             tag = f"[request {key}]"
-            if display != tag and (
-                not visible_question(question) or display not in (question, tag + " " + question)
-            ):
+            rendered = terminal_display(question)
+            if display != tag and (not rendered or display not in (rendered, tag + " " + rendered)):
                 return
             db.execute("update deferred set sent=1 where id=?", (key,))
         else:
@@ -231,6 +234,7 @@ def dispatch_pending(db, stamp):
             desktop_submit(thread, pane, stamp, text)
         else:
             native_submit(pane, text)
+        return status
     except Exception:
         if not pending:
             with db:
@@ -246,6 +250,12 @@ def dispatch_pending(db, stamp):
                 queue_notice(
                     db, "Could not confirm submission. Check the Foreman pane before resending."
                 )
+                return "notice"
+            # A manual pickup can race a failed transport. Never report
+            # successful submission based on a claim alone.
+            if db.execute("select 1 from requests where id=? and claimed is not null", (key,)).fetchone():
+                return "claimed"
+            return "uncertain"
 
 
 def caller(thread, notifying=False):
@@ -477,6 +487,14 @@ def visible_question(text):
     )
 
 
+def terminal_display(text):
+    # Neither CLI guarantees bracketed paste. Keep the entire message in a
+    # single submission and hash the rendered display to prevent collisions.
+    if not visible_question(text) or re.search(r"\t|(?:^|\s)@\S", text):
+        return ""
+    return text.replace("\n", " ↵ ")
+
+
 def reserve_display(db, thread, text, key):
     # A queued prompt must never match a future repetition of the same instruction.
     digest = hashlib.sha256((thread + "\0" + text).encode()).digest()
@@ -487,7 +505,7 @@ def reserve_display(db, thread, text, key):
     return f"[request {key}] " + text
 
 
-def enqueue(db, q, stamp, test=False):
+def enqueue(db, q, stamp, test=False, *, immediate=False):
     if not SKILL.is_file():
         raise ValueError()
     thread, pane, current, status = route()
@@ -503,11 +521,11 @@ def enqueue(db, q, stamp, test=False):
         scope = thread.rsplit(":", 1)[0] if native else thread
         # Native prompts are submitted through a terminal. Keep control
         # keystrokes and client file mentions out of the input editor.
-        terminal_syntax = native and re.search(r"[\n\t]|(?:^|\s)@\S", q)
+        rendered = terminal_display(q) if native else q
         show = status in ("idle", "done") or selection()["provider"] == "claude"
         display = (
-            reserve_display(db, scope, q, key)
-            if show and not terminal_syntax
+            reserve_display(db, scope, rendered, key)
+            if show and rendered
             else f"[request {key}]"
         )
         db.execute("insert into jobs values(?,unixepoch(),?,null,?)", (key, q, int(test)))
@@ -515,7 +533,25 @@ def enqueue(db, q, stamp, test=False):
         db.execute("insert into requests values(?,?,null)", (key, display))
         if native:
             db.execute("insert into deferred(id) values(?)", (key,))
-            return "pending"
+    if native:
+        if immediate:
+            try:
+                outcome = dispatch_pending(db, stamp, expected_id=key)
+            except (ValueError, KeyError, subprocess.SubprocessError, OSError):
+                outcome = None
+            if outcome:
+                return outcome
+            # A manual pickup may win between commit and dispatch. Only a
+            # durable, unclaimed, unsent job earns a queue receipt.
+            claimed, sent, finished = db.execute("""
+                select claimed, sent, answer is not null from deferred
+                join jobs using(id) join requests using(id) where id=?
+            """, (key,)).fetchone()
+            if claimed is not None:
+                return "claimed"
+            if sent or finished:
+                return "uncertain"
+        return "pending"
     try:
         target, current_pane, checked, state = route()
         require(target == thread and checked == stamp and current_pane == pane)
@@ -666,20 +702,24 @@ def handle(db, pair, text, stamp):
         text = rest.strip()
     try:
         require(stamp)
-        state = enqueue(db, text, stamp)
+        recipient = label()
+        state = enqueue(db, text, stamp, immediate=True)
     except Exception:
         return send(
             pair,
             "Could not confirm submission. Check for a draft or dialog before repeating an action.",
         )
+    if state == "claimed":
+        return send(pair, "Already claimed by " + recipient + ".")
+    if state == "uncertain":
+        return send(pair, "Could not confirm submission. Check the Foreman pane before resending.")
+    if state == "notice":
+        return  # The durable outbox already holds the one uncertainty notice.
     if state == "pending":
-        return send(pair, "Queued for " + label() + ".")
-    send(
-        pair,
-        "Steering request submitted to GPT Foreman."
-        if state == "working"
-        else "Queued for GPT Foreman.",
-    )
+        return send(pair, "Queued for " + recipient + ".")
+    if state == "working":
+        return send(pair, "Steering request submitted to " + recipient + ".")
+    return send(pair, "Sent to " + recipient + ".")
 
 
 def deliver(db, pair):

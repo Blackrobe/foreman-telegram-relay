@@ -127,9 +127,18 @@ class Desktop(unittest.TestCase):
         relay.heartbeat(self.db, stamp)
         return thread, stamp
 
+    def test_desktop_receipt_after_guarded_submission(self):
+        _, stamp = self.working()
+        with patch.object(relay, "send") as ack:
+            relay.handle(self.db, {}, "hello", stamp)
+            self.assertEqual(self.sent, [("--if", "working", "t43", "--", relay.PREFIX + "hello")])
+            ack.assert_called_once_with({}, "Steering request submitted to Claude Foreman.")
+            relay.dispatch_pending(self.db, stamp)
+            self.assertEqual(len(self.sent), 1)
+
     def test_working_text_repeat_and_multiline(self):
         thread, stamp = self.working()
-        for question in ("hello", "hello", "two\nlines"):
+        for question in ("hello", "hello", "two\nlines", "two ↵ lines"):
             relay.enqueue(self.db, question, stamp)
             relay.dispatch_pending(self.db, stamp)
             relay.dispatch_pending(self.db, stamp)
@@ -141,7 +150,9 @@ class Desktop(unittest.TestCase):
             self.assertEqual(job["message"], question)
             tag = "[request " + job["id"] + "]"
             if "\n" in question:
-                self.assertEqual(display, tag)
+                self.assertEqual(display, "two ↵ lines")
+            elif question == "two ↵ lines":
+                self.assertEqual(display, tag + " two ↵ lines")
             elif getattr(self, "repeated", False):
                 self.assertEqual(display, tag + " hello")
             else:
