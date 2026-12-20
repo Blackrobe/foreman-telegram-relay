@@ -54,6 +54,8 @@ class Providers(unittest.TestCase):
         self.identity = self.enterContext(
             patch.object(r, "native_identity", return_value=("a" * 64, 32, "idle"))
         )
+        self.enterContext(patch.object(r, "registered_pane", return_value=PANE))
+        self.enterContext(patch.object(r, "process_session"))
         self.parent = self.enterContext(patch.object(r, "ancestor", return_value=True))
         self.route = self.enterContext(
             patch.object(
@@ -278,7 +280,7 @@ class Providers(unittest.TestCase):
         self.parent.return_value = False
         with self.assertRaises(ValueError):
             r.caller_key()
-        self.identity.return_value = ("c" * 64, 32, "idle")
+        self.identity.side_effect = [("a" * 64, 32, "idle"), ("c" * 64, 32, "idle")]
         with self.assertRaises(ValueError):
             r.selected_foreground(self.config)
 

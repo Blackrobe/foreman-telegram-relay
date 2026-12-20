@@ -109,10 +109,9 @@ def ready(config, state):
 def verified_pane(thread, stamp):
     config = selection()
     require(config["provider"] != "gpt" and session_key(config) == thread)
-    pane = config["pane"]
-    target, key, current, state = route()
-    require((target, key, current) == (thread, pane, stamp) and state in ("idle", "done"))
-    ready(config, state)
+    target, pane, current, state = route()
+    require((target, current) == (thread, stamp) and state in ("idle", "done"))
+    ready(dict(config, pane=pane), state)
     require(footer_digest(pane, config["lines"]) == config["footer"])
     return pane
 
@@ -133,7 +132,7 @@ def dispatch_pending(db, stamp):
     # an ambiguous timeout. A matching claim is the only acceptance signal.
     if selection()["provider"] == "gpt":
         return
-    thread, _, current, status = verified_read(route, notifying=True)
+    thread, live_pane, current, status = verified_read(route, notifying=True)
     if current != stamp or status not in ("idle", "done"):
         return
     with db:
@@ -158,7 +157,7 @@ def dispatch_pending(db, stamp):
         key = pending[0] if pending else None
         config = selection()
         try:
-            if footer_digest(config["pane"], config["lines"]) != config["footer"]:
+            if footer_digest(live_pane, config["lines"]) != config["footer"]:
                 return
             pane = verified_pane(thread, stamp)
             live(db, stamp)
@@ -547,6 +546,7 @@ def target_profile(provider):
     identity, state = routing.selected_foreground(config)
     require(state in ("done", "idle"))
     if provider != "gpt":
+        config = dict(config, pane=identity[1])
         ready(config, state)
         require(footer_digest(config["pane"], config["lines"]) == config["footer"])
     return config

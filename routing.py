@@ -225,30 +225,77 @@ def native_identity(provider, pane):
     return hashlib.sha256(json.dumps(data).encode()).hexdigest(), pid, agent["agent_status"]
 
 
-def selected_foreground(config):
-    provider = config["provider"]
-    if provider == "gpt":
-        return foreground(config["session"])
-    identity, _, state = native_identity(provider, config["pane"])
-    require(identity == config["identity"])
-    if provider == "gemini":
-        agent = herdr("agent", "get", config["pane"])["agent"]
+def registered_pane(config):
+    kind = PROVIDERS[config["provider"]][0]
+    matches = []
+    for agent in herdr("agent", "list")["agents"]:
         session = agent.get("agent_session") or {}
-        require(
-            agent["pane_id"] == config["pane"]
-            and session.get("agent") == "agy"
-            and session.get("value") == config["session"]
-        )
-    return (session_key(config), config["pane"], identity, config["footer"]), state
+        if agent["agent"] == kind and session.get("value") == config["session"]:
+            require(session.get("agent") == kind)
+            matches.append(agent["pane_id"])
+    (pane,) = matches
+    require(re.fullmatch(r"w\w+:p\w+", pane))
+    return pane
+
+
+def process_started(start_ticks):
+    with Path("/proc/stat").open() as stats:
+        (boot,) = [int(line.split()[1]) for line in stats if line.startswith("btime ")]
+    return boot + int(start_ticks) / os.sysconf("SC_CLK_TCK")
+
+
+def process_session(config, identity, pid):
+    # A restored registration can survive the process it used to describe.
+    if config["provider"] == "claude":
+        path = HOME / ".claude/sessions" / f"{pid}.json"
+        record = owned(path, stat.S_ISREG)
+        require(not record.st_mode & 0o022)
+        current = json.loads(path.read_text())
+        start = process_identity(pid, "claude")[1]
+        require(current["pid"] == pid and str(current["procStart"]) == start)
+        # A PID and its start ticks can both recur across boots.
+        require(record.st_mtime >= process_started(start))
+        require(current["sessionId"] == config["session"])
+    elif identity != config["identity"]:
+        # Require an explicit resume of this conversation, never --continue.
+        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")[1:]
+        flags = (b"--conversation", b"--resume", b"-r")
+        values = []
+        for index, arg in enumerate(args):
+            flag, sep, value = arg.partition(b"=")
+            require(flag not in (b"--continue", b"-c", b"--"))
+            if flag in flags:
+                values.append(value if sep else args[index + 1])
+        require(values == [config["session"].encode()])
+
+
+def binding(config):
+    pane = registered_pane(config)
+    identity, pid, state = native_identity(config["provider"], pane)
+    process_session(config, identity, pid)
+    require(registered_pane(config) == pane)
+    require(native_identity(config["provider"], pane) == (identity, pid, state))
+    return pane, identity, pid, state
+
+
+def selected_foreground(config):
+    if config["provider"] == "gpt":
+        return foreground(config["session"])
+    # The enrollment digest namespaces existing jobs. Only the current
+    # verified process and pane belong in the live lease.
+    pane, identity, _, state = binding(config)
+    return (session_key(config), pane, identity, config["footer"]), state
 
 
 def caller_key():
     config = selection()
     provider = config["provider"]
     require(os.environ.get(PROVIDERS[provider][1]) == config["session"])
-    if provider != "gpt":
-        identity, pid, _ = native_identity(provider, config["pane"])
-        require(identity == config["identity"] and ancestor(pid))
+    if provider == "gpt":
+        require(ancestor(writer(config["session"])[0]))
+    else:
+        pane, _, pid, _ = binding(config)
+        require(os.environ.get("HERDR_PANE_ID") == pane and ancestor(pid))
         if provider == "gemini":
             require(
                 os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID", config["session"])
@@ -269,4 +316,9 @@ def footer_digest(pane, lines):
     )
     tail = view.rstrip("\n").splitlines()[-lines:]
     require(len(tail) == lines and tail[0].strip() and any(s.strip() for s in tail[1:]))
+    # Ignore changing Claude usage counters, preserving the input and layout.
+    tail = [
+        re.sub(r"(\| ctx )\d+%( \| 5h )\d+%( \| 7d )\d+%", r"\1<PCT>\2<PCT>\3<PCT>", s)
+        for s in tail
+    ]
     return hashlib.sha256(json.dumps(tail).encode()).hexdigest()

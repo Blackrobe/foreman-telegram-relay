@@ -108,6 +108,8 @@ def main(args):
         config.update(lines=lines, footer=digest)
     identity, status = r.selected_foreground(config)
     r.require(status in ("idle", "done"))
+    if provider != "gpt":
+        r.require(identity[1:3] == (config["pane"], config["identity"]))
     print(provider, identity[1], status, config.get("footer", ""))
     if op in ("select", "enroll"):
         r.require(extra == ([] if provider == "gpt" else [str(lines), digest]))

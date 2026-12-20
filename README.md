@@ -100,7 +100,7 @@ By default the watcher skips `ACK`, `PROGRESS` and `INFO`. For workers that use 
 
 ## Recovery and upgrades
 
-- If a draft, resized terminal or permission dialog blocks delivery, inspect the pane. For a changed process, session or footer, repeat the probe and local selection. Do not weaken identity checks.
+- If a draft, resized terminal or permission dialog blocks delivery, inspect the pane. For a changed session or footer, repeat the probe and local selection. Do not weaken identity checks.
 - Unclaimed requests expire after 15 minutes. On lost identity they can be canceled. Before resending, check whether the agent has already acted. A missing reply does not imply failure.
 - Stop both units before local recovery or upgrades. Check outstanding work first. With services stopped, `python3 -IB "$app/select_foreman.py" reconciled` prints unresolved IDs. Only after verifying the disposition of **every** request locally, pass the complete ID list after `reconciled` to close those records without executing or answering them.
 - To upgrade, keep the private state directory intact. Back up the installed program and units outside the checkout. Copy the reviewed program files and units listed in `install.sh` over their installed counterparts, reload the user manager, then repeat verification. Restore the previous program and units for rollback.
@@ -117,3 +117,10 @@ systemd-analyze --user verify systemd/*.service
 ```
 
 [Apache License 2.0](LICENSE)
+
+
+## After a reboot
+
+Enable both user units for login startup. They can start before herdr. The relay retries until the selected session returns. It never launches a replacement agent. A resumed session may have a new pane ID. The original enrollment still identifies its jobs, while a fresh process check and heartbeat authorize delivery.
+
+Claude Code must report the same session through herdr and its current PID record in the default Claude sessions directory. A replacement Gemini process must run with `--no-server` and an explicit conversation ID via `--conversation`, `--resume` or `-r`. Codex still needs the selected thread writer. Missing or duplicate registrations prevent native delivery. Check the route and empty composer after recovery. Local selection is required for a different conversation or a changed footer.
