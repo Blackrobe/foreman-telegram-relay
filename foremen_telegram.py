@@ -81,6 +81,11 @@ def label():
 def ready(config, state):
     pane = config["pane"]
     kind = PROVIDERS[config["provider"]][0]
+    if routing.desktop(pane):
+        require(state in ("idle", "done"))
+        current, _, _, observed = routing.desktop_binding(config)
+        require((current, observed) == (pane, state))
+        return
     agent = herdr("agent", "get", pane)["agent"]
     require(agent["pane_id"] == pane and agent["agent"] == kind and agent["agent_status"] == state)
     if config["provider"] == "gemini" or agent.get("agent_session"):
@@ -114,6 +119,19 @@ def verified_pane(thread, stamp):
     ready(dict(config, pane=pane), state)
     require(footer_digest(pane, config["lines"]) == config["footer"])
     return pane
+
+
+def desktop_submit(thread, pane, stamp, text):
+    require(routing.desktop(pane))
+    require(text.startswith(PREFIX) or re.fullmatch(r"Inbox monitor: review lines \d+-\d+", text))
+    # Check the original lease including process, terminal creation and boot
+    # after reading the footer. An address and idle status alone are reusable.
+    current, target, fresh, state = route()
+    require((current, target, fresh) == (thread, pane, stamp))
+    require(state in ("idle", "done"))
+    # hc 0.1.23 supports --if idle and working only. Never force a dialog.
+    guard = ["--if", "idle"] if state == "idle" else []
+    routing.hc("send", *guard, pane, "--", text, timeout=8)
 
 
 def native_submit(pane, text):
@@ -179,7 +197,12 @@ def dispatch_pending(db, stamp):
             db.execute("update monitor_queue set sent=unixepoch() where thread=?", (thread,))
     try:
         text = PREFIX + display if pending else "Inbox monitor: review lines " + monitor[0]
-        native_submit(pane, text)
+        if routing.desktop(pane):
+            require(verified_pane(thread, stamp) == pane)
+            live(db, stamp)
+            desktop_submit(thread, pane, stamp, text)
+        else:
+            native_submit(pane, text)
     except Exception:
         if not pending:
             with db:
@@ -199,11 +222,7 @@ def dispatch_pending(db, stamp):
 
 def caller(thread, notifying=False):
     current, pane, stamp, _ = verified_read(route, notifying=notifying)
-    require(
-        thread == current
-        and os.environ.get("HERDR_ENV") == "1"
-        and os.environ.get("HERDR_PANE_ID") == pane
-    )
+    require(thread == current and routing.caller_pane() == pane)
     return stamp
 
 
@@ -269,6 +288,11 @@ def empty_composer(screen):
 
 
 def steer(thread, pane, stamp, key):
+    if routing.desktop(pane):
+        require(empty_composer(routing.desktop_screen(pane)))
+        require(route() == (thread, pane, stamp, "working"))
+        routing.hc("send", "--if", "working", pane, "--", PREFIX + f"[request {key}]", timeout=8)
+        return
     (agent,) = [a for a in herdr("agent", "list")["agents"] if a["pane_id"] == pane]
     require(
         agent["agent"] == "codex"

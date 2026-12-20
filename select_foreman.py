@@ -15,17 +15,22 @@ import routing as r
 def candidate(provider):
     session = os.environ[r.PROVIDERS[provider][1]]
     r.require(r.re.fullmatch(r.UUID, session))
-    pane = os.environ["HERDR_PANE_ID"]
-    r.require(os.environ.get("HERDR_ENV") == "1" and r.re.fullmatch(r"w\w+:p\w+", pane))
+    pane = r.caller_pane()
     config = dict(provider=provider, session=session)
-    if provider == "gpt":
-        r.require(r.foreground(session)[0][1] == pane)
+    if r.desktop(pane):
+        config["pane"] = pane
+        actual, identity, pid, _ = r.desktop_binding(config)
+        r.require(actual == pane and r.ancestor(pid))
     else:
+        r.require(r.re.fullmatch(r"w\w+:p\w+", pane))
+        if provider == "gpt":
+            r.require(r.foreground(session)[0][1] == pane)
+            return config
         identity, pid, _ = r.native_identity(provider, pane)
         r.require(r.ancestor(pid))
-        if provider == "gemini":
-            r.require(os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID", session) == session)
-        config.update(identity=identity, pane=pane)
+    if provider == "gemini":
+        r.require(os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID", session) == session)
+    config.update(identity=identity, pane=pane)
     return config
 
 
@@ -108,7 +113,7 @@ def main(args):
         config.update(lines=lines, footer=digest)
     identity, status = r.selected_foreground(config)
     r.require(status in ("idle", "done"))
-    if provider != "gpt":
+    if provider != "gpt" or r.desktop(config.get("pane", "")):
         r.require(identity[1:3] == (config["pane"], config["identity"]))
     print(provider, identity[1], status, config.get("footer", ""))
     if op in ("select", "enroll"):

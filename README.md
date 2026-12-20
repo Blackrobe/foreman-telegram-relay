@@ -124,3 +124,11 @@ systemd-analyze --user verify systemd/*.service
 Enable both user units for login startup. They can start before herdr. The relay retries until the selected session returns. It never launches a replacement agent. A resumed session may have a new pane ID. The original enrollment still identifies its jobs, while a fresh process check and heartbeat authorize delivery.
 
 Claude Code must report the same session through herdr and its current PID record in the default Claude sessions directory. A replacement Gemini process must run with `--no-server` and an explicit conversation ID via `--conversation`, `--resume` or `-r`. Codex still needs the selected thread writer. Missing or duplicate registrations prevent native delivery. Check the route and empty composer after recovery. Local selection is required for a different conversation or a changed footer.
+
+## Desktop and TUI
+
+Use the same probe, preview and selection steps from the actual agent terminal. For Desktop, install the Linux core CLI at ~/.local/bin/hc on the same host as the services. The probe uses HC_TERMINAL_ID. The TUI uses HERDR_PANE_ID. Changing between Desktop and TUI requires a new probe and selection. Restarting the same backend allows a changed terminal address.
+
+Desktop uses local live terminals only. Both named tabs and direct hc run processes are eligible. An hc attach viewer can mirror status but cannot serve as the agent. The relay checks Linux foreground process groups, controlling terminal and session evidence twice. It never uses tab names as identity. A private Claude session directory must remain owner-only if the shell creates group-writable records.
+
+Desktop needs a reported agent status and verifiable local process data. Codex must expose the thread writer and rollout to the service account. Gemini must report as agy and explicitly resume the selected conversation. Missing evidence blocks delivery. The relay does not start or restore agents. Keep the composer empty for enrollment and delivery. A timed-out submission may still arrive, so verify before resending.

@@ -153,6 +153,113 @@ PROVIDERS = {
 }
 
 
+HC = HOME / ".local/bin/hc"
+DESKTOP_APPS = {"claude": "claude-code", "gemini": "agy", "gpt": "codex"}
+
+
+def desktop(pane):
+    return isinstance(pane, str) and bool(re.fullmatch(r"t[1-9][0-9a-z]*", pane))
+
+
+def caller_pane():
+    if os.environ.get("HERDR_ENV") == "1":
+        return os.environ.get("HERDR_PANE_ID")
+    pane = os.environ.get("HC_TERMINAL_ID", "")
+    require(desktop(pane))
+    return pane
+
+
+def hc(*args, timeout=3):
+    # A service call never borrows the caller's HC scope, peer or sender tag.
+    return json.loads(subprocess.check_output(
+        [HC, args[0], "--json", *args[1:]],
+        env={"HOME": str(HOME), "PATH": "/usr/bin:/bin"},
+        timeout=timeout, stderr=subprocess.DEVNULL,
+    ))
+
+
+def terminal_process(term):
+    # hc attach viewers mirror agent status. Resolve the actual controlling
+    # terminal, even for a shell child or a directly launched hc run agent.
+    leader = term["pid"]
+    require(type(leader) is int and leader > 1)
+    def fields(pid):
+        path = Path("/proc") / str(pid)
+        owned(path, stat.S_ISDIR)
+        return (path / "stat").read_text().rsplit(")", 1)[1].split()
+
+    root = fields(leader)
+    group = int(root[5])
+    require(int(root[3]) == leader and int(root[4]) != 0 and group > 1)
+    front = term.get("foreground") or {}
+    pid = front.get("pid", group)
+    require(type(pid) is int and pid > 1)
+    fg = fields(pid)
+    require(fg[2] == root[5] and fg[3:6] == root[3:6])
+    return pid, root[19]
+
+
+def desktop_observation(config):
+    provider = config["provider"]
+    app = DESKTOP_APPS[provider]
+    kind = PROVIDERS[provider][0]
+    found = []
+    for entry in hc("ls")["terminals"]:
+        pane = entry["address"]
+        if entry["state"] != "live" or entry["agent"] != app or not desktop(pane):
+            continue
+        term = hc("get", pane)
+        require(term["address"] == pane and term["state"] == "live")
+        front = term.get("foreground") or {}
+        if front.get("name") in ("hc", "herdr-core") or "attach" in term["argv"]:
+            continue
+        status = term.get("status") or {}
+        require(status.get("app") == app and term["reported"] is True)
+        pid, start = terminal_process(term)
+        if provider == "gpt":
+            if pid != lock_owner(HOME / ".codex/thread-writer-locks" / (config["session"] + ".lock")):
+                continue
+            proc = writer(config["session"])
+            require(proc[0] == pid)
+        else:
+            if provider == "gemini":
+                try:
+                    resumed = resumed_conversation(pid)
+                except (IndexError, ValueError):
+                    continue
+                if resumed != config["session"].encode():
+                    continue
+            proc = process_identity(pid, kind)
+            if provider == "claude":
+                path = HOME / ".claude/sessions" / f"{pid}.json"
+                owned(path, stat.S_ISREG)
+                if json.loads(path.read_text())["sessionId"] != config["session"]:
+                    continue
+            # Desktop has no Gemini session registration. Always require
+            # explicit --resume evidence, even for the original process.
+            process_session(dict(config, identity=""), None, pid)
+        require(status["state"] in ("idle", "done", "working", "blocked"))
+        data = ["hc", pane, term["created_ms"], term["pid"], start, proc,
+                Path("/proc/sys/kernel/random/boot_id").read_text().strip()]
+        digest = hashlib.sha256(json.dumps(data).encode()).hexdigest()
+        found.append((pane, digest, pid, status["state"]))
+    (match,) = found
+    return match
+
+
+def desktop_binding(config):
+    result = desktop_observation(config)
+    require(desktop_observation(config) == result)
+    return result
+
+
+def desktop_screen(pane):
+    require(desktop(pane))
+    screen = hc("read", pane, "--lines", "0")
+    require(screen["complete"] is True and screen["how"] == "screen")
+    return screen["text"]
+
+
 def selection(provider=None):
     require(provider is None or provider in PROVIDERS)
     path = SELECT if provider is None else BASE / ("enrolled-" + provider + ".json")
@@ -163,8 +270,10 @@ def selection(provider=None):
     require(provider is None or config["provider"] == provider)
     provider = config["provider"]
     require(provider in PROVIDERS and re.fullmatch(UUID, config["session"]))
+    if provider == "gpt" and "pane" in config:
+        require(desktop(config["pane"]))
     if provider != "gpt":
-        require(re.fullmatch(r"w[\w]+:p[\w]+", config["pane"]))
+        require(desktop(config["pane"]) or re.fullmatch(r"w\w+:p\w+", config["pane"]))
         require(re.fullmatch("[0-9a-f]{64}", config["footer"]))
         require(re.fullmatch("[0-9a-f]{64}", config["identity"]))
     return config
@@ -249,7 +358,14 @@ def process_session(config, identity, pid):
     if config["provider"] == "claude":
         path = HOME / ".claude/sessions" / f"{pid}.json"
         record = owned(path, stat.S_ISREG)
-        require(not record.st_mode & 0o022)
+        require(not record.st_mode & 0o002)
+        if record.st_mode & 0o020:
+            # Desktop shells can use umask 002. A group bit on a private
+            # single-link record grants no access through an owner-only directory.
+            require(record.st_nlink == 1)
+            require(not owned(path.parent, stat.S_ISDIR).st_mode & 0o077)
+            for directory in (HOME, path.parent.parent):
+                require(not owned(directory, stat.S_ISDIR).st_mode & 0o022)
         current = json.loads(path.read_text())
         start = process_identity(pid, "claude")[1]
         require(current["pid"] == pid and str(current["procStart"]) == start)
@@ -258,18 +374,25 @@ def process_session(config, identity, pid):
         require(current["sessionId"] == config["session"])
     elif identity != config["identity"]:
         # Require an explicit resume of this conversation, never --continue.
-        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")[1:]
-        flags = (b"--conversation", b"--resume", b"-r")
-        values = []
-        for index, arg in enumerate(args):
-            flag, sep, value = arg.partition(b"=")
-            require(flag not in (b"--continue", b"-c", b"--"))
-            if flag in flags:
-                values.append(value if sep else args[index + 1])
-        require(values == [config["session"].encode()])
+        require(resumed_conversation(pid) == config["session"].encode())
+
+
+def resumed_conversation(pid):
+    args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")[1:]
+    flags = (b"--conversation", b"--resume", b"-r")
+    values = []
+    for index, arg in enumerate(args):
+        flag, sep, value = arg.partition(b"=")
+        require(flag not in (b"--continue", b"-c", b"--"))
+        if flag in flags:
+            values.append(value if sep else args[index + 1])
+    (session,) = values
+    return session
 
 
 def binding(config):
+    if desktop(config["pane"]):
+        return desktop_binding(config)
     pane = registered_pane(config)
     identity, pid, state = native_identity(config["provider"], pane)
     process_session(config, identity, pid)
@@ -280,6 +403,9 @@ def binding(config):
 
 def selected_foreground(config):
     if config["provider"] == "gpt":
+        if desktop(config.get("pane", "")):
+            pane, identity, _, state = desktop_binding(config)
+            return (session_key(config), pane, identity), state
         return foreground(config["session"])
     # The enrollment digest namespaces existing jobs. Only the current
     # verified process and pane belong in the live lease.
@@ -295,7 +421,7 @@ def caller_key():
         require(ancestor(writer(config["session"])[0]))
     else:
         pane, _, pid, _ = binding(config)
-        require(os.environ.get("HERDR_PANE_ID") == pane and ancestor(pid))
+        require(caller_pane() == pane and ancestor(pid))
         if provider == "gemini":
             require(
                 os.environ.get("ANTIGRAVITY_ROOT_CONVERSATION_ID", config["session"])
@@ -307,13 +433,16 @@ def caller_key():
 def footer_digest(pane, lines):
     # Enroll only a reviewed empty input and stable footer. Never persist screen text.
     require(type(lines) is int and 2 <= lines <= 8)
-    view = subprocess.check_output(
-        [HERDR, "pane", "read", pane, "--source", "visible", "--format", "text"],
-        text=True,
-        env={"HOME": str(HOME), "PATH": "/usr/bin:/bin"},
-        stderr=subprocess.DEVNULL,
-        timeout=2,
-    )
+    if desktop(pane):
+        view = desktop_screen(pane)
+    else:
+        view = subprocess.check_output(
+            [HERDR, "pane", "read", pane, "--source", "visible", "--format", "text"],
+            text=True,
+            env={"HOME": str(HOME), "PATH": "/usr/bin:/bin"},
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
     tail = view.rstrip("\n").splitlines()[-lines:]
     require(len(tail) == lines and tail[0].strip() and any(s.strip() for s in tail[1:]))
     # Ignore changing Claude usage counters, preserving the input and layout.
@@ -321,4 +450,7 @@ def footer_digest(pane, lines):
         re.sub(r"(\| ctx )\d+%( \| 5h )\d+%( \| 7d )\d+%", r"\1<PCT>\2<PCT>\3<PCT>", s)
         for s in tail
     ]
+    if desktop(pane):
+        # A resized window only changes the length of horizontal rules.
+        tail = ["─" * 10 if re.fullmatch("─{10,}", row) else row for row in tail]
     return hashlib.sha256(json.dumps(tail).encode()).hexdigest()
