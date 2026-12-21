@@ -34,11 +34,9 @@ class Install(unittest.TestCase):
         self.assertEqual(self.state.stat().st_mode & 0o777, 0o700)
         self.assertNotEqual(subprocess.run(self.installer, capture_output=True).returncode, 0)
         self.assertTrue((self.app / "SKILL.md").is_file())
-        with (
-            patch.multiple(routing, BASE=self.state, SELECT=self.state / "foreman.json"),
-            patch.object(routing, "run", return_value="inactive"),
-        ):
-            select_foreman.require_drained()
+        with patch.multiple(routing, BASE=self.state, SELECT=self.state / "foreman.json"):
+            select_foreman.main(["select", "claude", "t9"])
+            self.assertEqual(routing.selection(), {"provider": "claude", "pane": "t9"})
 
     def test_watcher_inbox_formats_and_filters(self):
         subprocess.run(self.installer, capture_output=True, check=True)
@@ -57,6 +55,7 @@ class Install(unittest.TestCase):
         (self.app / "foremen_telegram.py").write_text(
             "import sys\nfrom pathlib import Path\n"
             "if sys.argv[1] == 'provider': print('GEMINI')\n"
+            "elif sys.argv[1] == 'inbox-reset': Path('reset').touch()\n"
             "else: Path('delivery').write_text(' '.join(sys.argv[1:]))\n"
         )
         sleep = self.home / "sleep"
@@ -71,12 +70,16 @@ class Install(unittest.TestCase):
         for mode, lines, expected in [
             ("default", reports, "1-5"),
             ("detailed", reports, "3-4"),
-            ("default", messages, "2-2"),
-            ("detailed", messages, "1-2"),
+            ("default", messages, "2-3"),
+            ("detailed", messages, "1-3"),
         ]:
             with self.subTest(mode=mode, expected=expected):
                 inbox.write_text(lines)
-                cursor.write_text("0\n")
+                if expected != "1-3":
+                    cursor.write_text("0\n")
+                else:
+                    (self.home/"reset").unlink(missing_ok=True)
+                    inbox.write_text(lines.replace("17:06", "18:06"))
                 delivery = self.home / "delivery"
                 delivery.unlink(missing_ok=True)
                 result = subprocess.run(
@@ -92,6 +95,8 @@ class Install(unittest.TestCase):
                 self.assertEqual(result.returncode, 42)
                 self.assertEqual(delivery.read_text(), f"monitor {expected} GEMINI")
                 self.assertEqual(cursor.read_text(), f"{len(lines.splitlines())}\n")
+
+        self.assertTrue((self.home/"reset").exists())
 
     def test_pair_owner_only_and_no_overwrite(self):
         def message(user):

@@ -7,7 +7,6 @@ import os
 import pathlib
 import re
 import secrets
-import stat
 import time
 import warnings
 
@@ -31,9 +30,6 @@ def pair():
     os.umask(0o077)
     folder = pathlib.Path.home() / ".config/foreman-telegram-relay"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = folder.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise SystemExit("Expected an owner-only config directory.")
     target = folder / "pair.json"
     if target.exists():
         raise SystemExit("Pairing file already exists. No changes made.")

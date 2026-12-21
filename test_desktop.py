@@ -1,277 +1,122 @@
-"""Synthetic Desktop terminal registry and Linux process fixtures."""
-
 import json
-import os
-import sqlite3
-import sys
-import tempfile
-import unittest
 from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_providers as fixtures
 import foremen_telegram as relay
 import routing as r
-import select_foreman as selector
+
+STATUS, SUBMIT = r.status, r.submit
 
 
-class Desktop(unittest.TestCase):
-    def setUp(self):
-        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.session = "12345678-1234-1234-1234-123456789abc"
-        self.config = dict(provider="claude", session=self.session, pane="t42", identity="a"*64, lines=4)
-        self.record = self.home / ".claude/sessions/43.json"
-        self.record.parent.mkdir(parents=True, mode=0o700)
-        self.record.parent.parent.chmod(0o755)
-        self.record.write_text(json.dumps(dict(sessionId=self.session, pid=43, procStart="5")))
-        self.record.chmod(0o664)
-        self.agent = dict(address="t43", pid=41, created_ms=10, state="live", reported=True,
-                          status=dict(app="claude-code", state="done"), argv=["bash"],
-                          foreground=dict(name="claude", pid=43))
-        self.viewer = dict(self.agent, address="t44", argv=["hc", "attach", "t43"],
-                           foreground=dict(name="hc", pid=55))
-        self.registry = [self.viewer, self.agent]
-        self.screen = "❯ \n" + "─"*50 + "\nmodel\nmode"
-        self.sent = []
-        self.enterContext(patch.dict(os.environ, dict(
-            HC_TERMINAL_ID="t43", CLAUDE_CODE_SESSION_ID=self.session), clear=True))
-        self.enterContext(patch.object(r, "HOME", self.home))
-        self.enterContext(patch.object(r, "hc", side_effect=self.hc))
-        self.enterContext(patch.object(r, "services", return_value={"test": (1, "boot")}))
-        self.enterContext(patch.object(r, "selection", return_value=self.config))
-        self.enterContext(patch.object(relay, "selection", return_value=self.config))
-        self.enterContext(patch.object(r, "terminal_process", return_value=(43, "1")))
-        self.enterContext(patch.object(r, "process_identity", return_value=[43, "5", 43, "boot"]))
-        self.enterContext(patch.object(r, "process_started", return_value=1))
-        self.parent = self.enterContext(patch.object(r, "ancestor", return_value=True))
-        self.config["footer"] = r.footer_digest("t43", 4)
-        self.db = sqlite3.connect(":memory:")
-        self.addCleanup(self.db.close)
-        relay.setup(self.db)
+class Transport(fixtures.Fixture):
+    def test_actual_transport_argv_no_screen_or_identity_gate(self):
+        # Public-safe excerpts of observed layout. No transcript or identity.
+        screens = ("❯\u00a0\n" + "─"*216 + "\n  Opus 5.5 | effort medium | ctx 0% | 7d 10%\n"
+                   "  ⏵⏵ bypass permissions on · 1 shell · ↓ to manage",
+                   "  ⏵⏵ bypass permissions on · 1 shell · esc to interrupt · ↓ to manage",
+                   "› Different placeholder", "❯ unfinished draft", "Allow? 1. yes 2. no", "")
+        with patch.object(r, "status", STATUS), patch.object(r, "submit", SUBMIT), patch.object(
+            subprocess, "check_output") as get, patch.object(subprocess, "run") as run:
+            for provider in r.PROVIDERS:
+                for pane in ("t42", "w2:p9"):
+                    r.save(r.SELECT, r.profile(provider, pane))
+                    for i, screen in enumerate(screens):
+                        state = ("idle", "working", "working", "working", "blocked", "done")[i]
+                        get.return_value = json.dumps(dict(
+                            status=dict(state=state, app="changed"), pid=i, screen=screen,
+                            result=dict(pane=dict(agent_status=state)))).encode()
+                        run.return_value.stdout = json.dumps({"started": True, "status": state})
+                        text = f"Question {self.uid}"
+                        self.accept(text)
+                        relay.dispatch_pending(self.db)
+                        get.assert_called_once()
+                        self.assertIn("get", get.call_args.args[0])
+                        run.assert_called_once()
+                        cmd = run.call_args.args[0]
+                        self.assertEqual(cmd[-1], relay.PREFIX + text)
+                        self.assertIn(pane, cmd)
+                        if pane == "t42":
+                            self.assertIn("--force", cmd)
+                        self.assertEqual(self.row("select stage from delivery order by rowid desc")[0], "submitted")
+                        self.assertIn("send" if pane == "t42" else "run", cmd)
+                        run.reset_mock()
+                        get.reset_mock()
 
-    def hc(self, op, *args, **kw):
-        if op == "ls":
-            return dict(terminals=[dict(address=t["address"], state=t["state"],
-                                        agent=t["status"]["app"]) for t in self.registry])
-        if op == "get":
-            return next(t for t in self.registry if t["address"] == args[0])
-        if op == "read":
-            self.assertEqual(args, ("t43", "--lines", "0"))
-            return dict(text=self.screen, complete=True, how="screen")
-        self.assertEqual(op, "send")
-        self.sent.append(args)
-        return {"started": True}
+    def test_failed_status_waits_and_negative_start_is_uncertain(self):
+        self.status.side_effect = OSError
+        self.accept("force")
+        with patch.object(r, "submit", SUBMIT), patch.object(subprocess, "run") as run:
+            relay.dispatch_pending(self.db)
+            run.assert_not_called()
+            self.status.side_effect = None
+            run.return_value.stdout = b'{"started":false}'
+            relay.dispatch_pending(self.db)
+            relay.dispatch_pending(self.db)
+            run.assert_called_once()
+        self.assertEqual(self.row("select stage from delivery"), ("uncertain",))
+        self.assertEqual(relay.claim(self.db, "force")["message"], "force")
 
-    def test_tab_and_direct_launch_ignore_viewer(self):
-        self.assertEqual(selector.candidate("claude")["pane"], "t43")
-        self.assertEqual(r.caller_key(), r.session_key(self.config))
-        self.agent.update(pid=43, argv=["claude"], foreground=None)
-        self.assertEqual(r.route()[1], "t43")
-        self.registry = [self.viewer]
+    def test_malformed_status_waits_on_both_backends(self):
+        with patch.object(r, "status", STATUS), patch.object(subprocess, "check_output") as get:
+            for pane in ("t42", "w2:p9"):
+                r.save(r.SELECT, r.profile("claude", pane))
+                for body in (b"null", b"[]", b'{"status":42,"result":{"pane":null}}'):
+                    get.return_value = body
+                    self.assertEqual(relay.pane_status(pane), "offline")
+                    self.accept(str(self.uid))
+                    relay.dispatch_pending(self.db)
+            self.submit.assert_not_called()
+            get.return_value = b'{"status":{"state":"done"},"result":{"pane":{"agent_status":"working"}}}'
+            relay.dispatch_pending(self.db)
+            self.assertEqual(self.submit.call_count, 6)
+
+    def test_installed_cli_nonzero_until_backend_ready(self):
+        stub = self.home/"hc"
+        stub.write_text("""#!/bin/bash
+if [[ $1 == get ]]; then
+    [[ -f $HOME/ready ]] || exit 5
+    echo '{"status":{"state":"working"}}'
+else
+    echo "$6" >> "$HOME/sends"
+    [[ -f $HOME/ready ]] || exit 5
+    echo '{"started":true,"status":"working"}'
+fi
+""")
+        stub.chmod(0o700)
+        subprocess.run(["/usr/bin/bash", "-n", stub], check=True)
+        with patch.multiple(r, HC=stub, ENV={"HOME": str(self.home)}, status=STATUS, submit=SUBMIT):
+            self.accept("after reboot")
+            relay.dispatch_pending(self.db)
+            self.assertFalse((self.home/"sends").exists())
+            self.assertEqual(self.row("select stage from delivery"), ("waiting",))
+            (self.home/"ready").touch()
+            relay.recover(self.db)
+            relay.dispatch_pending(self.db)
+            relay.dispatch_pending(self.db)
+        self.assertEqual((self.home/"sends").read_text().splitlines(), [relay.PREFIX + "after reboot"])
+
+    def test_backend_disappears_between_probe_and_submit(self):
+        self.accept("recover first")
+        self.accept("later")
+        self.submit.side_effect = subprocess.CalledProcessError(5, "hc")
+        relay.dispatch_pending(self.db)
+        self.submit.assert_called_once()
+        key, = self.row("select id from delivery where recovery=1")
+        self.submit.side_effect = None
+        relay.dispatch_recovery(self.db)
+        relay.dispatch_pending(self.db)
+        self.assertIn("recover-request " + key, self.submit.call_args_list[1].args[1])
+        self.assertEqual(self.submit.call_args_list[2].args[1], relay.PREFIX + "later")
+        self.assertEqual(json.loads(self.command("recover-request", key)[1])["message"], "recover first")
         with self.assertRaises(ValueError):
-            r.route()
+            relay.claim(self.db, "recover first")
 
-    def test_reconnect_new_address_and_generation(self):
-        old = r.route()
-        self.registry = []
-        with patch.object(relay.time, "sleep"):
-            self.assertIsNone(relay.snapshot())
-        self.agent.update(address="t45", created_ms=55)
-        self.registry = [self.agent]
-        new = r.route()
-        self.assertEqual(new[0], old[0])
-        self.assertEqual(new[1], "t45")
-        self.assertNotEqual(old[2], new[2])
-        with self.assertRaises(ValueError):
-            r.caller_key()
-        with patch.dict(os.environ, HC_TERMINAL_ID="t45"):
-            self.assertEqual(r.caller_key(), old[0])
-
-    def test_untrusted_record_and_duplicate_terminal(self):
-        self.record.parent.chmod(0o755)
-        with self.assertRaises(ValueError):
-            r.route()
-        self.record.parent.chmod(0o700)
-        self.registry.append(dict(self.agent, address="t46"))
-        with self.assertRaises(ValueError):
-            r.route()
-        self.registry.pop()
-        self.parent.return_value = False
-        with self.assertRaises(ValueError):
-            r.caller_key()
-        self.record.write_text(json.dumps(dict(sessionId="other")))
-        with self.assertRaises(ValueError):
-            r.route()
-
-    def test_dispatch_and_reply_only_once(self):
-        thread, _, stamp, _ = r.route()
-        relay.heartbeat(self.db, stamp)
-        relay.enqueue(self.db, "hello", stamp)
-        empty = self.screen
-        self.screen = "draft" + empty
-        relay.dispatch_pending(self.db, stamp)
-        self.assertFalse(self.sent)
-        self.screen = empty.replace("─"*50, "─"*75)
-        relay.dispatch_pending(self.db, stamp)
-        relay.dispatch_pending(self.db, stamp)
-        self.assertEqual(self.sent, [("t43", "--", relay.PREFIX+"hello")])
-        job = relay.claim(self.db, r.caller_key(), "hello")
-        relay.reply(self.db, thread, job["id"], "ready")
-        relay.notify(self.db, thread, "test")
-        self.assertEqual(self.db.execute("select count(*) from outgoing").fetchone()[0], 2)
-
-    def working(self):
-        self.agent["status"]["state"] = "working"
-        self.screen += " · esc to interrupt"
-        thread, _, stamp, _ = r.route()
-        relay.heartbeat(self.db, stamp)
-        return thread, stamp
-
-    def test_desktop_receipt_after_guarded_submission(self):
-        _, stamp = self.working()
-        with patch.object(relay, "send") as ack:
-            relay.handle(self.db, {}, "hello", stamp)
-            self.assertEqual(self.sent, [("--if", "working", "t43", "--", relay.PREFIX + "hello")])
-            ack.assert_called_once_with({}, "Steering request submitted to Claude Foreman.")
-            relay.dispatch_pending(self.db, stamp)
-            self.assertEqual(len(self.sent), 1)
-
-    def test_working_text_repeat_and_multiline(self):
-        thread, stamp = self.working()
-        for question in ("hello", "hello", "two\nlines", "two ↵ lines"):
-            relay.enqueue(self.db, question, stamp)
-            relay.dispatch_pending(self.db, stamp)
-            relay.dispatch_pending(self.db, stamp)
-            args, = self.sent
-            self.sent.clear()
-            self.assertEqual(args[:-1], ("--if", "working", "t43", "--"))
-            display = args[-1].removeprefix(relay.PREFIX)
-            job = relay.claim(self.db, thread, display)
-            self.assertEqual(job["message"], question)
-            tag = "[request " + job["id"] + "]"
-            if "\n" in question:
-                self.assertEqual(display, "two ↵ lines")
-            elif question == "two ↵ lines":
-                self.assertEqual(display, tag + " two ↵ lines")
-            elif getattr(self, "repeated", False):
-                self.assertEqual(display, tag + " hello")
-            else:
-                self.assertEqual(display, "hello")
-                self.repeated = True
-            with self.assertRaises(ValueError):
-                relay.claim(self.db, thread, display)
-
-    def test_steer_draft_dialog_and_transition(self):
-        thread, stamp = self.working()
-        clean = self.screen
-        relay.enqueue(self.db, "hello", stamp)
-        for state, screen in (("working", "draft" + clean), ("working", clean + "?"),
-                              ("blocked", clean), ("working", clean.split(" ·")[0])):
-            self.agent["status"]["state"] = state
-            self.screen = screen
-            relay.dispatch_pending(self.db, stamp)
-            self.assertFalse(self.sent)
-        self.screen = clean
-        with patch.object(relay, "verify_steer", side_effect=[None, ValueError()]):
-            relay.dispatch_pending(self.db, stamp)
-        self.assertFalse(self.sent)
-        self.agent["status"]["state"] = "idle"
-        self.screen = clean.split(" ·")[0]
-        relay.dispatch_pending(self.db, stamp)
-        self.assertEqual(self.sent, [("--if", "idle", "t43", "--", relay.PREFIX+"hello")])
-
-    def test_draft_during_last_route_check(self):
-        _, stamp = self.working()
-        relay.enqueue(self.db, "hello", stamp)
-        calls = 0
-        def observe(**kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == 3:
-                self.screen = "draft " + self.screen
-            return r.route(**kwargs)
-        with patch.object(relay, "route", side_effect=observe):
-            relay.dispatch_pending(self.db, stamp)
-        self.assertEqual(calls, 3)
-        self.assertFalse(self.sent)
-        self.assertEqual(self.db.execute("select sent from deferred").fetchone(), (0,))
-
-    def test_steer_timeout_never_resubmits(self):
-        thread, stamp = self.working()
-        relay.enqueue(self.db, "hello", stamp)
-        def uncertain(op, *args, **kwargs):
-            result = self.hc(op, *args, **kwargs)
-            if op == "send":
-                raise TimeoutError()
-            return result
-        with patch.object(r, "hc", side_effect=uncertain):
-            relay.dispatch_pending(self.db, stamp)
-            relay.dispatch_pending(self.db, stamp)
-        self.assertEqual(len(self.sent), 1)
-        with self.assertRaises(ValueError):
-            relay.claim(self.db, thread, "hello")
-
-    def test_working_monitor_waits(self):
-        thread, stamp = self.working()
-        with self.db:
-            self.db.execute("insert into monitor_queue values(?,?,?,0)", (thread, "2-4", stamp))
-        relay.dispatch_pending(self.db, stamp)
-        self.assertFalse(self.sent)
-
-    def test_monitor_delivery_and_ack(self):
-        thread, _, stamp, _ = r.route()
-        relay.heartbeat(self.db, stamp)
-        with self.db:
-            self.db.execute("insert into monitor_queue values(?,?,?,0)", (thread, "2-4", stamp))
-        relay.dispatch_pending(self.db, stamp)
-        self.assertEqual(self.sent, [("t43", "--", "Inbox monitor: review lines 2-4")])
-        with patch.object(relay, "acknowledged", return_value=4):
-            relay.handled(self.db, r.caller_key(), "4")
-        self.assertFalse(self.db.execute("select 1 from monitor_queue").fetchone())
-
-    def test_replacement_after_footer_does_not_receive_text(self):
-        thread, pane, stamp, _ = r.route()
-        relay.verified_pane(thread, stamp)
-        self.agent["created_ms"] += 1
-        with self.assertRaises(ValueError):
-            relay.desktop_submit(thread, pane, stamp, relay.PREFIX + "private")
-        self.assertFalse(self.sent)
-
-    def test_two_gemini_sessions(self):
-        config = dict(self.config, provider="gemini")
-        self.agent["status"]["app"] = "agy"
-        self.registry = [dict(self.agent, address="t47"), self.agent]
-        with patch.object(r, "resumed_conversation", side_effect=[
-            b"22222222-2222-2222-2222-222222222222", self.session.encode(), self.session.encode()
-        ]):
-            self.assertEqual(r.desktop_observation(config)[0], "t43")
-        with patch.object(r, "resumed_conversation", return_value=self.session.encode()):
-            with self.assertRaises(ValueError):
-                r.desktop_observation(config)
-
-    def test_agent_changed_during_verification(self):
-        with patch.object(r, "desktop_observation", side_effect=[
-            ("t43", "first", 43, "idle"), ("t43", "second", 44, "idle")
-        ]), self.assertRaises(ValueError):
-            r.route()
-
-
-class Terminal(unittest.TestCase):
-    def test_controlling_tty(self):
-        def stat(session, tty, group):
-            return f"7 (agent) S 1 {group} {session} {tty} 9 " + "0 "*14
-        with patch.object(r, "owned"), patch.object(Path, "read_text") as read:
-            term = dict(pid=7, foreground=dict(pid=9))
-            root = stat(7, 11, 7)
-            read.side_effect = [root, stat(7, 11, 9)]
-            self.assertEqual(r.terminal_process(term)[0], 9)
-            for wrong in (stat(7, 11, 8), stat(7, 12, 9), stat(8, 11, 9)):
-                read.side_effect = [root, wrong]
-                with self.assertRaises(ValueError):
-                    r.terminal_process(term)
-
-    def test_hc_uses_local_scope_without_sender(self):
-        with patch.object(r.subprocess, "check_output", return_value=b"{}") as run:
-            r.hc("send", "t43", "--", "question")
-            self.assertEqual(run.call_args.args[0][1:], ["send", "--json", "t43", "--", "question"])
-            self.assertEqual(set(run.call_args.kwargs["env"]), {"HOME", "PATH"})
+    def test_missing_selection_reports_and_advances(self):
+        r.SELECT.unlink()
+        self.accept("unconfigured")
+        self.assertIn("No selected pane", self.row("select body from outbox")[0])
+        self.assertEqual(self.row("select id from cursor"), (1,))

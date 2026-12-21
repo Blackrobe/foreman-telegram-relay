@@ -1,139 +1,51 @@
 # Foreman Telegram Relay
 
-Control one selected terminal agent from a paired private Telegram chat. The relay runs on Linux under your user account and connects to [herdr](https://herdr.dev/). You can switch between locally enrolled Codex, Gemini and Claude Code sessions without changing bots.
+Send instructions from one paired private Telegram chat to a local herdr terminal running Claude Code, Codex or Gemini. The Linux relay uses Python 3.11 or newer, SQLite, Bash, systemd user services and either the Desktop core CLI at `~/.local/bin/hc` or the TUI CLI at `~/.local/bin/herdr`.
 
-```text
-Telegram DM → relay → local SQLite queue → selected herdr pane
-                   ← verified claim and reply ← agent helper
-```
+**Trust the entire local account.** The selected destination consists of a provider and a pane address. A reused address can send messages to the wrong program, including a shell. Desktop uses `hc send --force`. TUI uses `herdr pane run`. Enter can submit an existing draft, answer a dialog or run a shell command. Use dedicated terminals and check their addresses after a restart. Every local process with access to the helper can claim jobs and send replies. Read [SECURITY.md](SECURITY.md) before installation.
 
-An idle agent sees messages such as `[Telegram] Q: How far did the tests get?`. A queue receipt confirms local storage. The agent must claim the exact request before acting. Repeated messages include a unique ID. On both herdr Desktop and TUI, Claude Code also receives ordinary text during a working turn when its verified composer is empty. Desktop uses `hc send --if working` and TUI uses `herdr agent prompt`. Neither forces input. Inbox monitors wait for idle. Native prompts show each line break as ` ↵ ` to avoid sending an extra Enter. Match the exact display to retrieve the original lines. Special terminal input, long messages and other busy providers can receive an ID alone.
+## Install
 
-**Security boundary.** A paired account can send instructions to an agent that has your local permissions. Use a dedicated bot and an account with the least access needed. Review [the agent instructions](SKILL.md) and [security notes](SECURITY.md) before connecting a session. Start with a harmless request. Avoid sending secrets or sensitive data.
-
-## Requirements
-
-- Linux with a running systemd user manager, Bash, GNU coreutils, awk, Python 3.11+ at `/usr/bin/python3` and SQLite 3.38+ through Python. No Python packages are required.
-- A local herdr instance with its Unix socket at `~/.config/herdr/herdr.sock`. The relay uses herdr's JSON agent and pane commands and requires access to its own user's process information and locks.
-- Put the actual herdr executable and the chosen CLI in `~/.local/bin`. A symlink to the executable works. A wrapper that launches a different binary can fail identity checks.
-- A dedicated Telegram bot created through BotFather, without a webhook or another poller.
-
-| Profile | CLI in its own herdr pane | Required session environment |
-| --- | --- | --- |
-| `gemini` | `agy --no-server` | `ANTIGRAVITY_CONVERSATION_ID` and matching herdr session |
-| `claude` | `claude` | `CLAUDE_CODE_SESSION_ID` |
-| `gpt` | `codex --no-daemon` | `CODEX_THREAD_ID`, local writer lock and `codex queue` |
-
-These integrations depend on CLI versions, terminal layout and herdr's detection rules. The relay refuses an unverified session. For Gemini and Claude the helper must run as a descendant of the selected CLI on the same host.
-
-## Setup
-
-### 1. Install and pair
-
-From the repository root, as your regular user, run
+Run `bash install.sh` once from this checkout. It installs inert files and refuses to overwrite existing state. Create a dedicated bot with BotFather. From a local shell run
 
 ```bash
-bash install.sh
-systemctl --user daemon-reload
 app="$HOME/.local/share/foreman-telegram-relay"
 python3 -IB "$app/pair.py"
 ```
 
-The installer copies files and user units. It refuses to overwrite existing files or state. Enter the bot token at the hidden prompt. Send the one-time pairing code directly to your bot within three minutes. The local pairing file contains the token. Keep it private.
+Enter the bot token at the hidden prompt. Send the one-time pairing code to the bot privately within three minutes. The poller verifies the bot, webhook and paired owner. It only accepts incoming messages from that private owner. Forwarded messages, old messages and captions are accepted. Media without text produces a description of the attachment type. The relay does not download attachments.
 
-### 2. Verify the agent
+## Select a pane
 
-Start the desired CLI in a dedicated herdr pane. Tell **the agent in that pane** to read the installed `SKILL.md`, follow it for every Telegram request and run the following probe from its own tools. Use the matching profile name.
-
-```bash
-python3 -IB "$HOME/.local/share/foreman-telegram-relay/select_foreman.py" probe gemini
-```
-
-Ensure the agent reloads these instructions in future sessions. The probe records a candidate only. Running it from a separate shell will fail the session checks.
-
-### 3. Select an idle session
-
-Return to the setup shell. For Gemini or Claude, inspect the empty input area in the target pane. Count from a stable nonempty row at or above the input through the bottom of its footer, including the full composer. Choose 2–8 lines. For example, if the input has an upper border, a prompt, a lower border and a status line, use 4.
+Use actual terminal addresses from your installation. Replace these examples.
 
 ```bash
-python3 -IB "$app/select_foreman.py" preview gemini 4
-```
-
-Confirm the printed digest changes with an unsent draft and returns after clearing it. Never enroll a draft, settings page or permission dialog. If the digest is unstable, stop. Paste the verified empty digest when prompted.
-
-```bash
-read -r -p 'Empty composer digest: ' digest
-python3 -IB "$app/select_foreman.py" select gemini 4 "$digest"
-```
-
-For Codex skip footer capture and run `python3 -IB "$app/select_foreman.py" select gpt`. Selection requires both services to be stopped and previous requests and replies to be resolved.
-
-### 4. Start and verify
-
-```bash
-systemctl --user start foreman-telegram-watch foreman-telegram-relay
-```
-
-Allow a few seconds for the initial heartbeat, then check the route.
-
-```bash
+python3 -IB "$app/select_foreman.py" select claude t7
+python3 -IB "$app/select_foreman.py" enroll gpt w1:p2
+python3 -IB "$app/select_foreman.py" enroll gemini t8
+systemctl --user daemon-reload
+systemctl --user enable --now foreman-telegram-relay foreman-telegram-watch
 python3 -IB "$app/foremen_telegram.py" check
 ```
 
-In your paired chat, send `/status` and then a harmless message such as “Reply with READY only.” Check the pane and the reply. If you want startup at login, enable both units with `systemctl --user enable foreman-telegram-watch foreman-telegram-relay`. An enabled service cannot recreate an agent process.
+Alternatively, run `probe PROVIDER` in the destination terminal to save its address, then `preview PROVIDER` and `select PROVIDER` from a shell. `enroll` saves a route without switching. Each command accepts an explicit final pane argument. Follow [SKILL.md](SKILL.md) in the receiving agents.
 
-## Using the bot
+For upgrades stop both units, back up the app and private state, finish outstanding work and replace the Python files, watch.sh and SKILL.md. Remove obsolete relay_once.sh. Keep a copy of the old foreman and enrollment JSON profiles under a private pre-direct-backup subdirectory in the state directory before reselecting. Startup reads scopes from those profiles and from legacy-scopes.jsonl, which retains prior session scopes on selection. A deleted session cannot be reconstructed from a digest alone. Re-select or enroll each current pane. Existing profiles with a pane remain readable. On startup the poller migrates old queues and removes obsolete lease tables. A legacy pending job inherits the selected route. Restart both units. The services resume at user login after a reboot. They cannot launch or restore agents. Re-select changed addresses explicitly.
 
-| Message | Result |
-| --- | --- |
-| `/help` | Show command help |
-| `/status` | Check the active route |
-| `/route` | Show the selected provider and switch syntax |
-| `/route gemini`, `/route claude`, `/route gpt` | Select a previously enrolled idle session |
-| Plain text | Queue a request for the active session |
+## Telegram and local commands
 
-To add another profile, run its probe and preview, then use `enroll` in place of `select`. Send a switch command alone. Wait for confirmation and check `/status` before sending more work. The relay rejects stale switch commands and holds the current route if it cannot verify both sessions or work is outstanding. It can discard follow-ups in the same Telegram batch to prevent misdelivery.
+- `/start` and `/help` show help. `/status` and `/route` show the configured pane, its reported state and outstanding deliveries.
+- `/route claude`, `/route gpt` and `/route gemini` switch subsequent requests. Already stored requests retain their destinations. Optional `/claude TEXT`, `/gpt TEXT` and `/gemini TEXT` address the active provider.
+- A working turn gets a steer. Idle and other states get the same one-time terminal submission. No screen text or process identity is inspected. The backend may still wait or refuse. An unavailable backend or unknown status keeps the request queued until the backend reports a state. A nonzero command exit during submission schedules an atomic pickup without retyping the instruction. A missing selection file returns a no-pane notice. A queued receipt identifies a known offline destination or a missing transport. A submission receipt does not guarantee a claim.
+- Messages appear as `[Telegram] Q: ...`. Line breaks display as ↵ and tabs as ⇥. Repeated displays include a unique tag. Match the whole displayed string to get the original message.
+- `foremen_telegram.py serve` runs one poller. `provider` and `check` show configuration and status. `pending` shows the oldest unclaimed display for the active route. `match` consumes one JSON string from stdin. `progress ID`, `reply ID` and `notify` take plain text on stdin. `unfinished` lists previously claimed requests without executing them again. Treat this output as private.
+- `monitor FIRST-LAST PROVIDER` records a range. Exit 3 means waiting for acknowledgement, 0 means already handled, and 1 indicates failure. `handled LAST` advances the reviewed cursor. The watcher polls every six minutes. The internal inbox-reset command clears the old acknowledgement and alerts the owner after rotation. From then on, use the exact `handled LAST TOKEN` from the current prompt. Earlier acknowledgements cannot advance the new file. Write worker names to `~/.config/foreman-telegram-relay/mail/workers.txt`, one per line. Inbox records in `inbox-foreman.log` use `YYYY-MM-DD HH:MM UTC | worker | event | body` or WIB. Only line ranges are sent. The active Foreman reviews all outstanding handoffs between Foremen because the cursor is shared. Extended ranges include earlier unacknowledged lines. Set `FOREMAN_WORKER_FILTER=detailed` on the watcher to suppress routine lifecycle events.
+- `select_foreman.py reconciled` lists unfinished IDs. Supply the complete list only after manually reconciling those requests. It closes jobs without sending or replaying them.
 
-The watcher is required even if you do not use worker reports. Its roster starts empty. For optional local coordination, put one alphanumeric worker name per line in `~/.config/foreman-telegram-relay/mail/workers.txt`. Append reports to `inbox-foreman.log` in the same directory using the form `YYYY-MM-DD HH:MM UTC | worker1 | DONE | summary`. Both UTC and WIB timestamp suffixes are accepted. The watcher checks every six minutes and sends line ranges to the agent. It does not automatically forward worker reports to Telegram. See [acknowledgments](SKILL.md).
+## Failure and recovery
 
-By default the watcher skips `ACK`, `PROGRESS` and `INFO`. For workers that use `WORKER_PROGRESS`, `CHECKPOINT` and other detailed status events, set `Environment=FOREMAN_WORKER_FILTER=detailed` in the watcher unit’s `[Service]` section. This replaces the default list with the detailed list in [watch.sh](watch.sh). In this mode a plain `PROGRESS` event triggers review. Both filters leave messages addressed to the selected Foreman eligible for review.
+The relay stores each incoming job and Telegram update offset in one transaction. A malformed route produces a notice and leaves the selection unchanged. A failed update rolls back partial work and holds the offset for retry on the next poll. An update with a non-infrastructure error is skipped after three consecutive failures, with a resend notice and a preview when available. Other storage and route I/O failures hold the offset indefinitely. The relay issues one notice after three failures when storage and Telegram are available. A failed route write holds later updates until the selection is installed. An earlier interrupted pickup takes priority over newer instructions on its pane. Warnings become due at 75 seconds. The poller checks between blocking operations and batches notices to target delivery within three minutes. Network delays can extend that time. The relay checks deadlines between updates and outgoing sends. A combined warning groups requests by destination and reason while retaining independent retry counts. Very large bursts use shorter previews or counts to fit one message. Expiry still names each request and withdraws its unsent receipt. Unsubmitted jobs expire after 15 minutes. Submitted and uncertain attempts remain claimable for two hours from the attempt. The paired owner receives a reason and up to 60 characters of the original text. Offline jobs wait for the same address. A timed-out prompt stays matchable. The relay records attempts before calling external transports. It never automatically retypes a terminal prompt. For a Telegram server error or response timeout, the relay tries up to three times in total. An ambiguous timeout can produce a duplicate reply. A crash between reservation and delivery can leave a job unsubmitted. End-to-end exactly-once delivery cannot be guaranteed by the external APIs.
 
-## Recovery and upgrades
+If submission was interrupted, the relay sends a separate pickup instruction and retries failed pickup delivery at the original address. Use `recover-request ID` as directed to claim the original message once. It shares the atomic claim with `match`. If both attempts are interrupted, review pending work manually. After restart check `unfinished` and reconcile work before acting. A failed Telegram chunk does not suppress a later answer. Definite connection failures before sending are retried. A repeated failure of an individual poller step produces one warning after three consecutive failures. Uncertain or rejected output stays in the private SQLite outbox for local review and generates a separate notice. Keep sensitive content out of logs.
 
-- If a draft, resized terminal or permission dialog blocks delivery, inspect the pane. For a changed session or footer, repeat the probe and local selection. Do not weaken identity checks.
-- Unclaimed requests expire after 15 minutes. On lost identity they can be canceled. Before resending, check whether the agent has already acted. A missing reply does not imply failure.
-- Stop both units before local recovery or upgrades. Check outstanding work first. With services stopped, `python3 -IB "$app/select_foreman.py" reconciled` prints unresolved IDs. Only after verifying the disposition of **every** request locally, pass the complete ID list after `reconciled` to close those records without executing or answering them.
-- To upgrade, keep the private state directory intact. Back up the installed program and units outside the checkout. Copy the reviewed program files and units listed in `install.sh` over their installed counterparts, reload the user manager, then repeat verification. Restore the previous program and units for rollback.
-- To stop and disable both units, run `systemctl --user disable --now foreman-telegram-relay foreman-telegram-watch`. This stops delivery. Work already started by an agent can continue.
-
-## Tests
-
-From the checkout, run the offline tests. The tests use fake Telegram endpoints, local fixtures and simulated sessions.
-
-```bash
-for file in *.sh; do bash -n "$file" || exit 1; done
-python3 -IB -m unittest discover -s . -p 'test_*.py'
-systemd-analyze --user verify systemd/*.service
-```
-
-[Apache License 2.0](LICENSE)
-
-
-## After a reboot
-
-Enable both user units for login startup. They can start before herdr. The relay retries until the selected session returns. It never launches a replacement agent. A resumed session may have a new pane ID. The original enrollment still identifies its jobs, while a fresh process check and heartbeat authorize delivery.
-
-Claude Code must report the same session through herdr and its current PID record in the default Claude sessions directory. A replacement Gemini process must run with `--no-server` and an explicit conversation ID via `--conversation`, `--resume` or `-r`. Codex still needs the selected thread writer. Missing or duplicate registrations prevent native delivery. Check the route and empty composer after recovery. Local selection is required for a different conversation or a changed footer.
-
-## Desktop and TUI
-
-Use the same probe, preview and selection steps from the actual agent terminal. For Desktop, install the Linux core CLI at ~/.local/bin/hc on the same host as the services. The probe uses HC_TERMINAL_ID. The TUI uses HERDR_PANE_ID. Changing between Desktop and TUI requires a new probe and selection. Restarting the same backend allows a changed terminal address.
-
-Desktop uses local live terminals only. Both named tabs and direct hc run processes are eligible. An hc attach viewer can mirror status but cannot serve as the agent. The relay checks Linux foreground process groups, controlling terminal and session evidence twice. It never uses tab names as identity. A private Claude session directory must remain owner-only if the shell creates group-writable records.
-
-Desktop needs a reported agent status and verifiable local process data. Codex must expose the thread writer and rollout to the service account. Gemini must report as agy and explicitly resume the selected conversation. Missing evidence blocks delivery. The relay does not start or restore agents. Keep the composer empty for enrollment and delivery. A timed-out submission may still arrive, so verify before resending.
-
-
-### Telegram acknowledgements
-
-“Steering request submitted” confirms a working-turn submission. “Sent” confirms idle or done submission, including acceptance by the Codex queue. “Queued” means the relay held that specific request for later dispatch. A working Gemini session waits for idle. These receipts do not confirm a claim or completion.
+Run offline tests with `python3 -IB -m unittest discover -s . -p 'test_*.py'`.

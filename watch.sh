@@ -27,7 +27,7 @@ save_position() {
     mv -f -- "$cursor.next" "$cursor"
 }
 if [[ ! -e $cursor ]]; then
-    save_position "$(wc -l < "$inbox")"
+    save_position 0
 fi
 read -r n < "$cursor"
 [[ $n =~ ^[0-9]+$ ]]
@@ -39,10 +39,27 @@ wait_for_inbox_poll() {
 while :; do
     provider=$(/usr/bin/python3 -IB "$helper" provider)
     t=$(wc -l < "$inbox")
-    if (( t < n )); then
-        printf '%s | Inbox shorter than cursor. Check rotation.\n' "$(TZ=UTC date '+%F %R UTC')" >> "$errors"
-        exit 1
+    inode=$(stat -c '%d-%i' "$inbox")
+    previous=$inode
+    if [[ -s $cursor.inode ]]; then read -r previous < "$cursor.inode"; fi
+    changed=0
+    if [[ -s $cursor.snapshot ]]; then
+        read -r count digest < "$cursor.snapshot"
+        if (( t < count )) || [[ $(head -n "$count" "$inbox" | sha256sum) != "$digest" ]]; then
+            changed=1
+        fi
     fi
+    if (( t < n || changed )) || [[ $previous != "$inode" ]]; then
+        # A line number from the previous file cannot acknowledge this one.
+        /usr/bin/python3 -IB "$helper" inbox-reset
+        save_position 0
+        n=0
+    fi
+    printf '%s\n' "$inode" > "$cursor.inode.next"
+    mv -f -- "$cursor.inode.next" "$cursor.inode"
+    # Detect truncation and regrowth even when the inode and size survive.
+    printf '%s %s\n' "$t" "$(head -n "$t" "$inbox" | sha256sum)" > "$cursor.snapshot.next"
+    mv -f -- "$cursor.snapshot.next" "$cursor.snapshot"
     if (( t > n )); then
         start=$n
         if [[ -s $mail/.foreman-handled ]]; then
@@ -58,7 +75,7 @@ while :; do
                 next
             }
             FNR <= start || FNR > end || NF < 4 || $1 !~ /^[0-9: -]*(UTC|WIB)$/ { next }
-            ($2 ~ /^(CLAUDE|GEMINI|GPT)_FOREMAN$/ && $3 == ("TO_" provider "_FOREMAN")) ||
+            ($2 ~ /^(CLAUDE|GEMINI|GPT)_FOREMAN$/ && $3 ~ /^TO_(CLAUDE|GEMINI|GPT)_FOREMAN$/) ||
             (($2 in owned) && $3 !~ ignored) {
                 if (!first) first=FNR
                 last=FNR
@@ -74,14 +91,17 @@ while :; do
             continue
         fi
         if (( result == 0 )); then
+            # Rescan a batch if the active route changed while filtering.
+            [[ $(/usr/bin/python3 -IB "$helper" provider) == "$provider" ]] || continue
             save_position "$t"
             n=$t
             failures=0
         else
             failures=$((failures+1))
-            if (( failures >= 5 )); then
+            if (( failures == 5 )); then
                 printf '%s | Five queue failures for lines %s. Cursor held at %s.\n' "$(TZ=UTC date '+%F %R UTC')" "$range" "$n" >> "$errors"
-                exit 1
+                printf '%s\n' 'Inbox watcher failed five times. Review pending reports locally.' |
+                    /usr/bin/python3 -IB "$helper" notify || true
             fi
         fi
     fi
