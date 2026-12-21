@@ -60,21 +60,28 @@ while :; do
     # Detect truncation and regrowth even when the inode and size survive.
     printf '%s %s\n' "$t" "$(head -n "$t" "$inbox" | sha256sum)" > "$cursor.snapshot.next"
     mv -f -- "$cursor.snapshot.next" "$cursor.snapshot"
-    if (( t > n )); then
-        start=$n
-        if [[ -s $mail/.foreman-handled ]]; then
-            read -r handled < "$mail/.foreman-handled"
-            if [[ $handled =~ ^[1-9][0-9]*$ ]] && (( handled > n && handled <= t )); then
-                start=$handled
-            fi
+    # The scan position detects rotation. Only handled acknowledges mail.
+    start=0
+    if [[ -s $mail/.foreman-handled ]]; then
+        read -r handled < "$mail/.foreman-handled"
+        if [[ $handled =~ ^[1-9][0-9]*$ ]] && (( handled <= t )); then
+            start=$handled
         fi
+    fi
+    if (( t > start )); then
         # Match headers only. Never send message bodies to the agent or the journal.
         range=$(awk -v ignored="$ignored" -v provider="$provider" -F '[[:space:]]*[|][[:space:]]*' -v start="$start" -v end="$t" '
             FILENAME == ARGV[1] {
                 if ($0 ~ /^[A-Za-z0-9_-]+$/) owned[$0]=1
                 next
             }
-            FNR <= start || FNR > end || NF < 4 || $1 !~ /^[0-9: -]*(UTC|WIB)$/ { next }
+            FNR <= start || FNR > end { next }
+            NF >= 2 && $1 ~ /^[0-9: -]*(UTC|WIB) [A-Za-z0-9_-]+ (→|->) (Claude|Gemini|GPT) Foreman$/ {
+                if (!first) first=FNR
+                last=FNR
+                next
+            }
+            NF < 4 || $1 !~ /^[0-9: -]*(UTC|WIB)$/ { next }
             ($2 ~ /^(CLAUDE|GEMINI|GPT)_FOREMAN$/ && $3 ~ /^TO_(CLAUDE|GEMINI|GPT)_FOREMAN$/) ||
             (($2 in owned) && $3 !~ ignored) {
                 if (!first) first=FNR

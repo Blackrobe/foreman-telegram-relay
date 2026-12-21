@@ -780,3 +780,39 @@ class Restart(fixtures.Fixture):
         self.assertEqual(self.row("select id from cursor"), (2,))
         self.assertIn("broken request", self.row("select body from outbox")[0])
         self.assertEqual(self.row("select question from jobs"), ("good request",))
+
+    def test_monitor_includes_filtered_gap_after_scan_and_retarget(self):
+        import routing as r
+        (self.home/relay.HANDLED).write_text("1739")
+        (self.home/"inbox-foreman.log").write_text("ignored\n"*1759)
+        self.command("monitor", "1757-1757", "CLAUDE")
+        relay.dispatch_monitor(self.db)
+        self.assertIn("1740-1757", self.submit.call_args.args[1])
+        self.restart()
+        r.save(r.SELECT, r.profile("gemini", "t98"))
+        self.command("monitor", "1759-1759", "GEMINI")
+        relay.dispatch_monitor(self.db)
+        self.assertEqual(self.submit.call_args.args[0], "t98")
+        self.assertIn("1740-1759", self.submit.call_args.args[1])
+        self.command("handled", "1759")
+        self.assertEqual(relay.acknowledged(), 1759)
+        self.assertEqual(self.command("monitor", "1757-1757", "GEMINI")[0], 0)
+        self.assertFalse(self.row("select 1 from monitor"))
+
+    def test_dispatch_repairs_preexisting_gap_and_keeps_alert_age(self):
+        (self.home/relay.HANDLED).write_text("3")
+        self.command("monitor","4-7","CLAUDE")
+        with self.db:
+            self.db.execute("update monitor set span='7-7',stage='submitted',retry_at=unixepoch()+300")
+        age = self.row("select created from monitor")
+        relay.dispatch_monitor(self.db)
+        self.assertIn("4-7", self.submit.call_args.args[1])
+        self.assertEqual(self.row("select created from monitor"), age)
+
+    def test_time_only_report_uses_previous_day_over_midnight(self):
+        import datetime
+        inbox = self.home/"inbox-foreman.log"
+        inbox.write_text("23:55 WIB | worker | DONE | example\n")
+        now = datetime.datetime(2026,1,1,17,5,tzinfo=datetime.timezone.utc).timestamp()
+        with patch.object(relay.time, "time", return_value=now):
+            self.assertEqual(relay.report_time(1), now - 600)

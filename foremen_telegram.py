@@ -753,7 +753,14 @@ def report_time(line):
             header = next(row for n, row in enumerate(stream, 1) if n == line).split("|", 1)[0].strip()
         date, zone = header.rsplit(" ", 1)
         tz = timezone(timedelta(hours={"UTC": 0, "WIB": 7}[zone]))
-        return min(now, int(datetime.strptime(date, "%Y-%m-%d %H:%M").replace(tzinfo=tz).timestamp()))
+        if re.fullmatch(r"\d{2}:\d{2}", date):
+            local = datetime.fromtimestamp(now, tz)
+            stamp = datetime.combine(local.date(), datetime.strptime(date, "%H:%M").time(), tz)
+            if stamp > local:
+                stamp -= timedelta(days=1)
+        else:
+            stamp = datetime.strptime(date, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+        return min(now, int(stamp.timestamp()))
     except (StopIteration, OSError, ValueError, KeyError, OverflowError):
         return now
 
@@ -790,17 +797,20 @@ def monitor(db, span, provider):
         config = r.selection()
         if config["provider"].upper() != provider:
             return 1
-        start = max(start, done + 1)
+        # Filtering determines what wakes the Foreman and starts the alert
+        # clock. Only handled can prove that an earlier line was reviewed.
+        trigger = max(start, done + 1)
+        start = done + 1
         if old:
             retarget_monitor(db, config)
             first, last = map(int, old[0].split("-"))
             if end > last or start < first:
                 # Keep the first report's clock and the one-shot alert flag.
                 db.execute("""update monitor set span=?,stage='waiting',retry_at=0,
-                    created=min(created,?)""", (f"{min(start, first)}-{max(end, last)}", report_time(start)))
+                    created=min(created,?)""", (f"{min(start, first)}-{max(end, last)}", report_time(trigger)))
         else:
             db.execute("""insert into monitor(singleton,span,provider,pane,stage,created)
-                values(1,?,?,?,'waiting',?)""", (f"{start}-{end}", config["provider"], config["pane"], report_time(start)))
+                values(1,?,?,?,'waiting',?)""", (f"{start}-{end}", config["provider"], config["pane"], report_time(trigger)))
         return 3
 
 
@@ -811,9 +821,16 @@ def dispatch_monitor(db):
         if not row:
             return
         span, pane, provider, created, warned, retry_at = row
-        if acknowledged() >= int(span.split("-")[1]):
+        done = acknowledged()
+        first, last = map(int, span.split("-"))
+        if done >= last:
             clear_monitor(db)
             return
+        if first != done + 1:
+            # Repair a pre-upgrade range even if no new worker report arrived.
+            span = f"{done + 1}-{last}"
+            db.execute("update monitor set span=?,retry_at=0 where singleton=1", (span,))
+            retry_at = 0
         config = r.selection()
         if retarget_monitor(db, config):
             pane, provider, retry_at = config["pane"], config["provider"], 0

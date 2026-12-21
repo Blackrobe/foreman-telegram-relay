@@ -97,6 +97,16 @@ class Install(unittest.TestCase):
                 self.assertEqual(cursor.read_text(), f"{len(lines.splitlines())}\n")
 
         self.assertTrue((self.home/"reset").exists())
+        # An earlier scan is not an acknowledgement. A newly eligible
+        # report and a direct handoff must both be picked up.
+        (mail/".foreman-handled").write_text("2\n")
+        cursor.write_text("3\n")
+        with inbox.open("a") as stream:
+            stream.write("11:00 UTC worker-2 → Claude Foreman | private\n")
+        result = subprocess.run(["/usr/bin/bash", self.app/"watch.sh"], cwd=self.home,
+                                env=dict(os.environ, PATH=f"{self.home}:/usr/bin:/bin"), timeout=5)
+        self.assertEqual(result.returncode, 42)
+        self.assertEqual(delivery.read_text(), "monitor 3-4 GEMINI")
 
     def test_pair_owner_only_and_no_overwrite(self):
         def message(user):
