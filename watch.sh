@@ -100,8 +100,6 @@ while :; do
             failures=$((failures+1))
             if (( failures == 5 )); then
                 printf '%s | Five queue failures for lines %s. Cursor held at %s.\n' "$(TZ=UTC date '+%F %R UTC')" "$range" "$n" >> "$errors"
-                printf '%s\n' 'Inbox watcher failed five times. Review pending reports locally.' |
-                    /usr/bin/python3 -IB "$helper" notify || true
             fi
         fi
     fi

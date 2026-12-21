@@ -73,15 +73,45 @@ def status(pane):
     return info.get("result", {}).get("pane", {}).get("agent_status", "unknown")
 
 
-def submit(pane, text):
+class DesktopSend:
+    """A slow client can be waiting for a draft or confirming a paste."""
+
+    def __init__(self, cmd):
+        self.process = subprocess.Popen(cmd, env=ENV, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def finish(self, timeout):
+        try:
+            output, _ = self.process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Killing the client drops an unpasted draft wait. Starting a
+            # second client risks a duplicate if it already pasted.
+            return self
+        if self.process.returncode:
+            raise subprocess.CalledProcessError(self.process.returncode, [HC, "send"])
+        return submitted(output)
+
+    def cancel(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.communicate()
+
+
+def submitted(output):
+    info = json.loads(output)
+    if not isinstance(info, dict) or info.get("started") is not True:
+        raise ValueError("Start unconfirmed")
+    return info.get("status")
+
+
+def submit(pane, text, *, control=False):
     if desktop(pane):
         cmd = [HC, "send", "--json", "--force", pane, "--", text]
+        if not control:
+            return DesktopSend(cmd).finish(12)
     else:
         cmd = [HERDR, "pane", "run", pane, text]
     result = subprocess.run(cmd, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, check=True, timeout=12)
     if desktop(pane):
-        info = json.loads(result.stdout)
-        if not isinstance(info, dict) or info.get("started") is not True:
-            raise ValueError("Start unconfirmed")
-        return info.get("status")
+        return submitted(result.stdout)

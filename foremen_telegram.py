@@ -1,5 +1,6 @@
 """Single-owner Telegram relay. Use python3 -IB."""
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import http.client
@@ -24,6 +25,10 @@ HANDLED = ".foreman-handled"
 PREFIX = "[Telegram] Q: "
 EXPIRE = 900
 WARNING = 75
+MONITOR_WARNING = 1800
+DRAFT_WAIT = "waiting for the Foreman pane, possibly an unfinished draft"
+# Only the poller owns clients. A restart uses the atomic pickup path.
+ACTIVE_SENDS = {}
 CLAIM_WINDOW = 7200
 MAX_SEND_ATTEMPTS = 3
 MAX_UPDATE_FAILURES = 3
@@ -78,7 +83,7 @@ def api(pair, method, **data):
 
 def send(pair, text):
     result = api(pair, "sendMessage", chat_id=pair["owner_id"], text=text,
-                 protect_content=True, link_preview_options={"is_disabled": True})
+                 link_preview_options={"is_disabled": True})
     if result["chat"]["id"] != pair["owner_id"]:
         raise ValueError()
 
@@ -130,8 +135,10 @@ def setup(db):
         db.execute("begin immediate")
         for table, field, spec in (("delivery", "sent_at", "integer"),
                                    ("delivery", "recovery", "integer default 0"),
+                                   ("delivery", "client_wait", "integer default 0"),
                                    ("delivery", "checked", "integer default 0"),
                                    ("outbox", "attempts", "integer default 0"),
+                                   ("monitor", "retry_at", "integer default 0"),
                                    ("monitor", "created", "integer default 0"),
                                    ("monitor", "warned", "integer default 0")):
             if field not in {col[1] for col in db.execute(f"pragma table_info({table})")}:
@@ -389,7 +396,16 @@ def pending_recoveries(db):
         group by pane""")}
 
 
+def discard_inactive_clients(db):
+    for key in list(ACTIVE_SENDS):
+        if not db.execute("""select 1 from delivery join jobs using(id) join requests using(id)
+                where id=? and stage='waiting' and claimed is null and answer is null
+                and created>unixepoch()-?""", (key, EXPIRE)).fetchone():
+            ACTIVE_SENDS.pop(key).cancel()
+
+
 def dispatch_pending(db):
+    discard_inactive_clients(db)
     rows = db.execute("""select d.id,provider,pane,display,receipt,jobs.rowid from delivery d
         join jobs using(id) join requests using(id) where stage='waiting' and claimed is null
         and answer is null and created>unixepoch()-? order by first_value(checked) over
@@ -401,7 +417,11 @@ def dispatch_pending(db):
         if time.monotonic() >= deadline:
             break
         held = pane in blocked and rowid > blocked[pane]
-        state = "offline" if held or pane in unavailable else pane_status(pane)
+        pending = ACTIVE_SENDS.get(key)
+        if pending is not None:
+            state = "waiting"
+        else:
+            state = "offline" if held or pane in unavailable else pane_status(pane)
         with db:
             db.execute("begin immediate")
             if not db.execute("""select 1 from delivery join jobs using(id) join requests using(id)
@@ -412,16 +432,29 @@ def dispatch_pending(db):
                 unavailable.add(pane)
                 if not receipt:
                     queue(db, "Queued for " + label(provider) + ".", key, "receipt")
-                why = "earlier recovery pending" if held else "pane unavailable"
+                why = "earlier request still pending" if held else "pane unavailable"
                 db.execute("update delivery set receipt=1,checked=unixepoch(),reason=? where id=?", (why, key))
                 continue
-            if db.execute("delete from outbox where job=? and kind='receipt' and stage='ready'", (key,)).rowcount:
+            if pending is None and db.execute("delete from outbox where job=? and kind='receipt' and stage='ready'", (key,)).rowcount:
                 receipt = 0
                 db.execute("update delivery set receipt=0 where id=?", (key,))
-            db.execute("update delivery set stage='sending',sent_at=unixepoch() where id=?", (key,))
+            db.execute("update delivery set stage='sending',sent_at=unixepoch(),client_wait=0 where id=?", (key,))
         # Never retype an uncertain submission. A late claim remains valid.
         try:
-            observation = r.submit(pane, PREFIX + display)
+            observation = ACTIVE_SENDS.pop(key).finish(0.05) if pending else r.submit(pane, PREFIX + display)
+            if isinstance(observation, r.DesktopSend):
+                ACTIVE_SENDS[key] = observation
+                blocked[pane] = rowid
+                with db:
+                    db.execute("begin immediate")
+                    if db.execute("select 1 from requests where id=? and claimed is not null", (key,)).fetchone():
+                        ACTIVE_SENDS.pop(key).cancel()
+                        db.execute("update delivery set stage='submitted',reason='' where id=?", (key,))
+                        continue
+                    db.execute("update delivery set stage='waiting',reason=?,receipt=1,client_wait=1 where id=?", (DRAFT_WAIT, key))
+                    if not receipt:
+                        queue(db, f"Queued for {label(provider)}. Still {DRAFT_WAIT}.", key, "receipt")
+                continue
             if isinstance(observation, str):
                 state = observation
         except FileNotFoundError:
@@ -442,7 +475,8 @@ def dispatch_pending(db):
                 if db.execute("select 1 from requests where id=? and claimed is not null", (key,)).fetchone():
                     db.execute("update delivery set stage='submitted',reason='' where id=?", (key,))
                     continue
-                pickup = int(isinstance(exc, (subprocess.CalledProcessError, OSError)) and not isinstance(exc, TimeoutError))
+                pickup = int(pending is not None or (
+                    isinstance(exc, (subprocess.CalledProcessError, OSError)) and not isinstance(exc, TimeoutError)))
                 if pickup:
                     blocked[pane] = rowid
                 db.execute("update delivery set stage='uncertain',reason=?,recovery=? where id=?",
@@ -451,6 +485,8 @@ def dispatch_pending(db):
         else:
             with db:
                 db.execute("update delivery set stage='submitted',reason='' where id=?", (key,))
+                if pending:
+                    receipt = not db.execute("delete from outbox where job=? and kind='receipt' and stage='ready'", (key,)).rowcount
                 if not receipt:
                     lead = "Steering request submitted to " if state == "working" else "Sent to "
                     queue(db, lead + label(provider) + ".", key, "receipt")
@@ -471,6 +507,10 @@ def reminders(db):
             event = "Request expired" if expired else "Request still pending"
             queue(db, f"{label(provider)}\n{event} ({why}): {preview(text)}", key, "expiry" if expired else "delay")
             if expired:
+                # Never leave a live draft waiter after deleting its job.
+                if key in ACTIVE_SENDS:
+                    ACTIVE_SENDS[key].cancel()
+                    del ACTIVE_SENDS[key]
                 db.execute("delete from outbox where job=? and kind in ('delay','receipt') and stage='ready'", (key,))
                 db.execute("update jobs set question='',answer='' where id=?", (key,))
                 db.execute("update requests set display='' where id=?", (key,))
@@ -512,18 +552,23 @@ def reply(db, key, answer, progress=False):
 
 
 def recover(db, startup=True):
-    # Only the single poller reserves external calls. Between iterations
-    # no call is active, so any sending row has lost its completion write.
+    # Live Desktop clients wait separately from abandoned reservations.
+    # After a restart, treat their original input as potentially delivered.
     with db:
         db.execute("begin immediate")
         if startup:
             db.execute("update delivery set checked=0 where recovery=2")
+            db.execute("""update delivery set stage='sending',client_wait=0
+                where stage='waiting' and client_wait=1""")
+        db.execute("""update delivery set stage='submitted',reason='',client_wait=0
+            where (stage='sending' or client_wait=1)
+            and id in (select id from requests where claimed is not null)""")
         if db.execute("update delivery set stage='uncertain',reason='relay restart',recovery=1 where stage='sending'").rowcount:
             queue(db, "Relay interrupted during submission. Check pending requests before resending.")
+        db.execute("update outbox set stage='uncertain' where kind='monitor' and stage='sending'")
         if db.execute("update outbox set stage='uncertain' where stage='sending'").rowcount:
             queue(db, "Relay interrupted during Telegram delivery. Check unresolved output locally.", kind="fallback")
-        if db.execute("update monitor set stage='uncertain' where stage='sending'").rowcount:
-            queue(db, "Inbox prompt interrupted. Review the inbox locally.")
+        db.execute("update monitor set stage='waiting',retry_at=0 where stage in ('sending','uncertain')")
         if startup and db.execute("""select 1 from jobs join requests using(id)
                          where claimed is not null and answer is null""").fetchone():
             queue(db, "Relay restarted with unfinished claims. Foreman can recover them with unfinished.")
@@ -550,7 +595,7 @@ def dispatch_recovery(db):
     try:
         r.submit(pane, f"Relay interrupted. Use python3 -IB {Path(__file__).resolve()} recover-request {key} "
                  "to claim the original Telegram message. Act only on a successful claim. "
-                 "Check for work already done before proceeding.")
+                 "Check for work already done before proceeding.", control=True)
     except (OSError, subprocess.SubprocessError, ValueError):
         with db:
             if db.execute("update delivery set recovery=2 where id=? and recovery=1", (key,)).rowcount:
@@ -588,6 +633,16 @@ def reserve_output(db):
             return None
         seq, kind, body, attempts = rows[0]
         ids = [(seq,)]
+        if kind == "monitor":
+            # A connection outage may leave a notice queued across a switch.
+            try:
+                body = monitor_alert(r.selection()["provider"])
+            except (OSError, ValueError, KeyError):
+                # Recreate the notice when a route exists, without holding
+                # unrelated Telegram replies behind this monitor record.
+                db.execute("delete from outbox where seq=?", (seq,))
+                db.execute("update monitor set warned=0")
+                return None
         if kind == "delay":
             alerts = db.execute("""select seq,kind,body,attempts from outbox
                 where stage='ready' and kind='delay' order by seq""").fetchall()
@@ -624,7 +679,7 @@ def deliver(db, pair):
         except Exception as exc:
             # The owner prefers a possible duplicate reply to a lost one on
             # transient Telegram failures. This never retries terminal input.
-            if isinstance(exc, (ServerFailure, OSError, http.client.HTTPException)):
+            if kind != "monitor" and isinstance(exc, (ServerFailure, OSError, http.client.HTTPException)):
                 # A combined warning can contain both new and retried jobs.
                 # Spend one attempt per row and report only exhausted rows.
                 with db:
@@ -647,7 +702,7 @@ def deliver(db, pair):
             stage = "rejected" if isinstance(exc, Rejected) else "uncertain"
             with db:
                 db.executemany("update outbox set stage=? where seq=?", [(stage, seq) for seq, in ids])
-                if kind != "fallback":
+                if kind not in ("fallback", "monitor"):
                     notice = f"Telegram delivery {stage} for one {kind} chunk. Review output {ids[0][0]} locally."
                     if kind in ("delay", "expiry"):
                         notice += "\n" + body
@@ -682,65 +737,103 @@ def handled(db, line, token=None):
             raise ValueError()
         if int(line) > acknowledged():
             subprocess.run(["/usr/bin/bash", WATCH, "--handled", line, MAIL], check=True, timeout=5)
-        db.execute("delete from monitor")
+        clear_monitor(db)
+
+
+def clear_monitor(db):
+    db.execute("delete from monitor")
+    db.execute("delete from outbox where kind='monitor' and stage='ready'")
+
+
+def report_time(line):
+    # Start at the first report, not at the next six-minute watcher scan.
+    now = int(time.time())
+    try:
+        with (MAIL / "inbox-foreman.log").open(errors="replace") as stream:
+            header = next(row for n, row in enumerate(stream, 1) if n == line).split("|", 1)[0].strip()
+        date, zone = header.rsplit(" ", 1)
+        tz = timezone(timedelta(hours={"UTC": 0, "WIB": 7}[zone]))
+        return min(now, int(datetime.strptime(date, "%Y-%m-%d %H:%M").replace(tzinfo=tz).timestamp()))
+    except (StopIteration, OSError, ValueError, KeyError, OverflowError):
+        return now
+
+
+def monitor_alert(provider):
+    return f"{label(provider)} hasn't read worker reports for 30 min. Check the Foreman pane."
+
+
+def retarget_monitor(db, config):
+    # Worker mail follows the active Foreman, unlike addressed Telegram jobs.
+    provider, pane = config["provider"], config["pane"]
+    changed = db.execute("""update monitor set provider=?,pane=?,stage='waiting',retry_at=0
+        where provider!=? or pane!=?""", (provider, pane, provider, pane)).rowcount
+    if changed:
+        db.execute("update outbox set body=? where kind='monitor' and stage='ready'", (monitor_alert(provider),))
+    return changed
 
 
 def monitor(db, span, provider):
     if not re.fullmatch("[1-9][0-9]*-[1-9][0-9]*", span):
         raise ValueError()
+    start, end = map(int, span.split("-"))
+    if start > end:
+        raise ValueError()
     with db:
         db.execute("begin immediate")
         done = acknowledged()
-        old = db.execute("select span,stage from monitor").fetchone()
+        old = db.execute("select span from monitor").fetchone()
         if old and int(old[0].split("-")[1]) <= done:
-            db.execute("delete from monitor")
-        if int(span.split("-")[1]) <= done:
+            clear_monitor(db)
+            old = None
+        if end <= done:
             return 0
         config = r.selection()
         if config["provider"].upper() != provider:
             return 1
-        if old and int(old[0].split("-")[1]) > done:
-            prior_end = int(old[0].split("-")[1])
-            end = int(span.split("-")[1])
-            if end > prior_end:
-                # A lost acknowledgement must not suppress new inbox lines.
-                # Review every outstanding line, even after uncertain delivery.
-                db.execute("delete from monitor")
-                start = min(int(old[0].split("-")[0]), int(span.split("-")[0]))
-                span = f"{start}-{end}"
-        db.execute("""insert or ignore into monitor(singleton,span,provider,pane,stage,created)
-            values(1,?,?,?,'waiting',unixepoch())""", (span, config["provider"], config["pane"]))
-        stage, = db.execute("select stage from monitor").fetchone()
-        return 1 if stage == "uncertain" else 3
+        start = max(start, done + 1)
+        if old:
+            retarget_monitor(db, config)
+            first, last = map(int, old[0].split("-"))
+            if end > last or start < first:
+                # Keep the first report's clock and the one-shot alert flag.
+                db.execute("""update monitor set span=?,stage='waiting',retry_at=0,
+                    created=min(created,?)""", (f"{min(start, first)}-{max(end, last)}", report_time(start)))
+        else:
+            db.execute("""insert into monitor(singleton,span,provider,pane,stage,created)
+                values(1,?,?,?,'waiting',?)""", (f"{start}-{end}", config["provider"], config["pane"], report_time(start)))
+        return 3
 
 
 def dispatch_monitor(db):
     with db:
         db.execute("begin immediate")
-        row = db.execute("select span,pane,stage,created,warned from monitor").fetchone()
+        row = db.execute("select span,pane,provider,created,warned,retry_at from monitor").fetchone()
         if not row:
             return
-        span, pane, stage, created, warned = row
+        span, pane, provider, created, warned, retry_at = row
         if acknowledged() >= int(span.split("-")[1]):
-            db.execute("delete from monitor")
+            clear_monitor(db)
             return
-        if stage != "waiting" or pane_status(pane) == "offline":
-            if not warned and time.time() - created >= WARNING:
-                queue(db, "Inbox review still pending. Review lines " + span + " and use handled.")
-                db.execute("update monitor set warned=1")
+        config = r.selection()
+        if retarget_monitor(db, config):
+            pane, provider, retry_at = config["pane"], config["provider"], 0
+        if not warned and time.time() - created >= MONITOR_WARNING:
+            queue(db, monitor_alert(provider), kind="monitor")
+            db.execute("update monitor set warned=1")
+        if retry_at > time.time() or pane_status(pane) == "offline":
             return
         token = inbox_epoch(db)
         suffix = f" and acknowledge with handled {span.split('-')[1]} {token}" if token else ""
         db.execute("update monitor set stage='sending'")
     try:
-        r.submit(pane, "Inbox monitor: review lines " + span + suffix)
-    except (OSError, subprocess.SubprocessError, ValueError):
+        r.submit(pane, "Inbox monitor: review lines " + span + suffix, control=True)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print("Inbox submission retry", type(exc).__name__, flush=True)
         with db:
-            db.execute("update monitor set stage='uncertain' where stage='sending'")
-            queue(db, "Inbox submission unconfirmed. Review lines " + span + " locally.")
+            db.execute("update monitor set stage='waiting',retry_at=0 where stage='sending'")
     else:
         with db:
-            db.execute("update monitor set stage='submitted' where stage='sending'")
+            db.execute("update monitor set stage='submitted',retry_at=unixepoch()+360 where stage='sending'")
 
 
 def due(db):
@@ -777,7 +870,7 @@ def cycle(db, pair, failures):
             try:
                 db.rollback()
                 with db:
-                    if failures[name] == 3:
+                    if failures[name] == 3 and name != "monitor":
                         queue(db, f"Repeated relay failures in {name}. Check the service locally.")
             except sqlite3.Error:
                 # Even the notice may need to wait for a storage outage.
@@ -848,8 +941,7 @@ def main():
             db.execute("delete from inbox_epoch")
             db.execute("insert into inbox_epoch values(?)", (secrets.token_hex(8),))
             (MAIL / HANDLED).unlink(missing_ok=True)
-            db.execute("delete from monitor")
-            queue(db, "Inbox was replaced or shortened. Reviewing the new file from line one.")
+            clear_monitor(db)
         else:
             raise ValueError()
 if __name__ == "__main__":

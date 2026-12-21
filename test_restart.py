@@ -157,7 +157,8 @@ class Restart(fixtures.Fixture):
         relay.upgrade(self.db)
         relay.dispatch_pending(self.db)
         relay.dispatch_monitor(self.db)
-        self.submit.assert_not_called()
+        self.submit.assert_called_once()
+        self.assertIn("1-2", self.submit.call_args.args[1])
         self.assertEqual(relay.claim(self.db, "before")["id"], "old")
         self.assertEqual(self.row("select count(*) from outbox"), (1,))
 
@@ -197,7 +198,7 @@ class Restart(fixtures.Fixture):
             for _ in range(5):
                 relay.cycle(self.db, {}, failures)
             self.assertEqual([step.call_count for step in steps], [5]*5)
-        self.assertEqual(self.row("select count(*) from outbox"), (5,))
+        self.assertEqual(self.row("select count(*) from outbox"), (4,))
 
     def test_route_intent_survives_crash_and_pending_is_scoped(self):
         import routing as r
@@ -246,7 +247,7 @@ class Restart(fixtures.Fixture):
         self.command("monitor", "1-2", "CLAUDE")
         relay.dispatch_monitor(self.db)
         with self.db:
-            self.db.execute("update monitor set created=created-120")
+            self.db.execute("update monitor set created=created-1800")
         relay.dispatch_monitor(self.db)
         relay.dispatch_monitor(self.db)
         self.assertEqual(self.row("select count(*) from outbox"), (1,))
@@ -273,7 +274,7 @@ class Restart(fixtures.Fixture):
         self.command("inbox-reset")
         self.assertEqual(relay.acknowledged(), 0)
         self.assertFalse(self.row("select 1 from monitor"))
-        self.assertTrue(self.row("select 1 from outbox"))
+        self.assertFalse(self.row("select 1 from outbox"))
 
     def test_single_poller_lock(self):
         with (self.home/"relay.lock").open("a") as lock:

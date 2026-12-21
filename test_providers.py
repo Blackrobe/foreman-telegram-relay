@@ -202,14 +202,14 @@ class Relay(Fixture):
         self.submit.side_effect = TimeoutError
         self.command("monitor", "5-5", "CLAUDE")
         relay.dispatch_monitor(self.db)
-        self.assertEqual(self.command("monitor", "5-5", "CLAUDE")[0], 1)
-        self.assertTrue(self.row("select 1 from outbox"))
+        self.assertEqual(self.command("monitor", "5-5", "CLAUDE")[0], 3)
+        self.assertFalse(self.row("select 1 from outbox"))
 
     def test_owner_outbound_and_telegram_rejection(self):
         with patch.object(relay, "api", return_value={"chat": {"id": 7}}) as post:
             REAL_SEND({"owner_id": 7}, "answer")
             self.assertEqual(post.call_args.kwargs["chat_id"], 7)
-            self.assertTrue(post.call_args.kwargs["protect_content"])
+            self.assertFalse(post.call_args.kwargs.get("protect_content", False))
         with patch.object(relay.http.client, "HTTPSConnection") as https:
             https.return_value.getresponse.return_value.status = 400
             with self.assertRaises(relay.Rejected):
